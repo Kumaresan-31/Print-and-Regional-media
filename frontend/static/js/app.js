@@ -582,6 +582,7 @@ function openPdfPreview(sourceId, targetDate, filename, title) {
     const titleEl = document.getElementById('pdfReaderTitle');
     const dlBtn = document.getElementById('pdfDownloadBtn');
     const tabBtn = document.getElementById('pdfOpenTabBtn');
+    const maxBtn = document.getElementById('btnTogglePdfFullscreen');
 
     if (!modal) return;
 
@@ -592,6 +593,7 @@ function openPdfPreview(sourceId, targetDate, filename, title) {
     if (iframe) iframe.src = previewUrl;
     if (dlBtn) dlBtn.href = downloadUrl;
     if (tabBtn) tabBtn.href = previewUrl;
+    if (maxBtn) maxBtn.innerHTML = '⛶ Maximize';
 
     modal.classList.add('open');
 }
@@ -918,7 +920,7 @@ async function openNewspaperNewsModal(sourceId, initialCategory = 'all') {
 
 function closeNewsModal() {
     const modal = document.getElementById('newspaperNewsModal');
-    if (modal) modal.classList.remove('open');
+    if (modal) modal.classList.remove('open', 'active');
 }
 
 async function switchNewsCategory(category) {
@@ -2842,12 +2844,31 @@ function setupEventListeners() {
 
     // 9. PDF Reader Modal
     const btnClosePdf = document.getElementById('btnClosePdfModal');
+    const btnTogglePdfFullscreen = document.getElementById('btnTogglePdfFullscreen');
+
+    if (btnTogglePdfFullscreen) {
+        btnTogglePdfFullscreen.addEventListener('click', () => {
+            const modalContent = document.querySelector('#pdfReaderModal .modal-pdf');
+            const modalBackdrop = document.getElementById('pdfReaderModal');
+            if (modalContent) {
+                const isFull = modalContent.classList.toggle('is-fullscreen');
+                if (modalBackdrop) modalBackdrop.classList.toggle('is-fullscreen', isFull);
+                btnTogglePdfFullscreen.innerHTML = isFull ? '🗗 Restore' : '⛶ Maximize';
+            }
+        });
+    }
+
     if (btnClosePdf) {
         btnClosePdf.addEventListener('click', () => {
             const pdfModal = document.getElementById('pdfReaderModal') || document.getElementById('pdfPreviewModal');
             const iframe = document.getElementById('pdfPreviewIframe');
             if (iframe) iframe.src = 'about:blank';
-            if (pdfModal) pdfModal.classList.remove('open');
+            if (pdfModal) {
+                pdfModal.classList.remove('open', 'active', 'is-fullscreen');
+                const modalContent = pdfModal.querySelector('.modal-pdf');
+                if (modalContent) modalContent.classList.remove('is-fullscreen');
+                if (btnTogglePdfFullscreen) btnTogglePdfFullscreen.innerHTML = '⛶ Maximize';
+            }
         });
     }
 
@@ -2955,9 +2976,9 @@ function setupEventListeners() {
             e.stopPropagation();
             const parentModal = btn.closest('.modal-backdrop');
             if (parentModal) {
-                parentModal.classList.remove('open');
+                parentModal.classList.remove('open', 'active');
             } else {
-                document.querySelectorAll('.modal-backdrop.open').forEach(m => m.classList.remove('open'));
+                document.querySelectorAll('.modal-backdrop.open, .modal-backdrop.active').forEach(m => m.classList.remove('open', 'active'));
             }
         });
     });
@@ -2966,7 +2987,7 @@ function setupEventListeners() {
     document.querySelectorAll('.modal-backdrop').forEach(backdrop => {
         backdrop.addEventListener('click', (e) => {
             if (e.target === backdrop) {
-                backdrop.classList.remove('open');
+                backdrop.classList.remove('open', 'active');
             }
         });
     });
@@ -2974,7 +2995,7 @@ function setupEventListeners() {
     // 14. Universal Keyboard Shortcut: Press Escape to close all open modals
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
-            document.querySelectorAll('.modal-backdrop.open').forEach(m => m.classList.remove('open'));
+            document.querySelectorAll('.modal-backdrop.open, .modal-backdrop.active').forEach(m => m.classList.remove('open', 'active'));
         }
     });
 

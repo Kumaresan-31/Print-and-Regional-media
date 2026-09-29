@@ -1,57 +1,15 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Automated ePaper Harvester | 50+ Configured Sources</title>
     <meta name="description" content="Automated ePaper harvesting platform: scheduled downloads, authentication, captcha bypass, and high-DPI PDF assembly across 50+ national and regional newspapers.">
-    <!-- Google Fonts: Outfit and JetBrains Mono -->
+    <!-- Canonical editorial fonts: Playfair Display (headlines) + Inter (body/UI) + JetBrains Mono (code) -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/css/style.css?v=2.5">
-    <style>
-        .nav-links {
-            display: inline-flex;
-            align-items: center;
-            gap: 0.5rem;
-            background: rgba(15, 23, 42, 0.9);
-            padding: 0.35rem 0.5rem;
-            border-radius: var(--radius-full, 9999px);
-            border: 1px solid rgba(255, 255, 255, 0.14);
-            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-        }
-        .nav-link {
-            display: inline-flex;
-            align-items: center;
-            gap: 0.55rem;
-            padding: 0.5rem 1.15rem;
-            color: #cbd5e1;
-            text-decoration: none;
-            font-size: 0.88rem;
-            font-weight: 700;
-            border-radius: var(--radius-full, 9999px);
-            border: 1px solid rgba(255, 255, 255, 0.08);
-            background: rgba(255, 255, 255, 0.03);
-            transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-            white-space: nowrap;
-        }
-        .nav-link:hover {
-            color: #ffffff;
-            background: rgba(255, 255, 255, 0.1);
-            border-color: rgba(255, 255, 255, 0.25);
-            transform: translateY(-1px);
-        }
-        .nav-link.active {
-            color: #ffffff;
-            background: linear-gradient(135deg, rgba(56, 189, 248, 0.3) 0%, rgba(168, 85, 247, 0.35) 100%);
-            border: 1px solid #38bdf8;
-            box-shadow: 0 0 16px rgba(56, 189, 248, 0.35), inset 0 1px 1px rgba(255, 255, 255, 0.3);
-        }
-        .nav-link .nav-icon {
-            font-size: 1.1rem;
-        }
-    </style>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Playfair+Display:ital,wght@0,600;0,700;0,800;1,600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/css/style.css?v=3.0">
 </head>
 <body class="dark-theme">
     <!-- Navigation Bar -->
@@ -112,8 +70,16 @@
                 <button class="btn btn-action-purge" id="btnPurgeExpired" title="Retention Purge Expired PDFs">
                     🧹
                 </button>
+                <!-- Light/Dark theme toggle -->
+                <button class="theme-toggle" id="themeToggleBtn" title="Toggle light/dark mode" aria-label="Toggle theme" onclick="toggleTheme()">
+                    🌙
+                </button>
             </div>
         </div>
+        <!-- Hamburger for mobile -->
+        <button class="nav-hamburger" id="navHamburger" aria-label="Open navigation menu" onclick="toggleMobileNav()">
+            <span></span><span></span><span></span>
+        </button>
     </header>
 
     <!-- Main Container -->
@@ -338,6 +304,7 @@
             <div class="modal-header">
                 <h3 id="pdfReaderTitle">ePaper Preview</h3>
                 <div class="modal-header-actions">
+                    <button id="btnTogglePdfFullscreen" class="btn btn-sm btn-outline" title="Toggle Fullscreen Width & Height">⛶ Maximize</button>
                     <a id="pdfOpenTabBtn" class="btn btn-sm btn-secondary" target="_blank" title="Open full PDF in dedicated browser tab">🔗 Fullscreen Tab ↗</a>
                     <a id="pdfDownloadBtn" class="btn btn-sm btn-primary" download target="_blank">⬇️ Download PDF</a>
                     <button class="btn-close" id="btnClosePdfModal" title="Close Reader">✕</button>
@@ -1604,6 +1571,45 @@
     }
     </script>
 
+    <!-- Site Footer -->
+    <footer class="site-footer">
+        <div class="footer-inner">
+            <span class="footer-brand">ePaper<span class="gradient-text">Harvester</span></span>
+            <nav class="footer-links" aria-label="Footer navigation">
+                <a href="/">Catalog</a>
+                <a href="/upload">PDF Harvester</a>
+                <a href="/inbox">Inbox</a>
+                <a href="/search">Search</a>
+            </nav>
+            <span class="footer-copy">&copy; 2026 ePaper Harvester v2.0 &mdash; All harvests automated.</span>
+        </div>
+    </footer>
+
+    <script>
+    // ── Theme toggle ──────────────────────────────────────────────────────────
+    (function initTheme() {
+        const saved = localStorage.getItem('epaper-theme') || 'dark';
+        document.documentElement.setAttribute('data-theme', saved);
+        document.body.classList.toggle('dark-theme', saved === 'dark');
+        const btn = document.getElementById('themeToggleBtn');
+        if (btn) btn.textContent = saved === 'dark' ? '☀️' : '🌙';
+    })();
+
+    function toggleTheme() {
+        const current = document.documentElement.getAttribute('data-theme') || 'dark';
+        const next = current === 'dark' ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', next);
+        document.body.classList.toggle('dark-theme', next === 'dark');
+        localStorage.setItem('epaper-theme', next);
+        const btn = document.getElementById('themeToggleBtn');
+        if (btn) btn.textContent = next === 'dark' ? '☀️' : '🌙';
+    }
+
+    // ── Mobile hamburger ─────────────────────────────────────────────────────
+    function toggleMobileNav() {
+        const nav = document.querySelector('.nav-links');
+        if (nav) nav.classList.toggle('open');
+    }
+    </script>
 </body>
 </html>
-

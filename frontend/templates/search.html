@@ -1,15 +1,15 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>PDF Newspaper Search & Clipping Intelligence | ePaper Harvester</title>
     <meta name="description" content="Dedicated full-text search across OCR-indexed harvested broadsheet newspapers with instant article clipping crops, 100% English translation, and publication-grade PDF reporting.">
-    <!-- Google Fonts: Outfit and JetBrains Mono -->
+    <!-- Editorial fonts: Playfair Display + Inter + JetBrains Mono -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Outfit:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/css/style.css?v=2.5">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Playfair+Display:ital,wght@0,600;0,700;0,800;1,600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/css/style.css?v=3.0">
     <style>
         body {
             background-color: #07090e;
@@ -490,13 +490,13 @@
 <body class="dark-theme">
 
     <!-- Global App Navbar -->
-    <header class="navbar" id="appNavbar" style="background:rgba(10,13,20,0.95);backdrop-filter:blur(16px);border-bottom:1px solid rgba(255,255,255,0.08);padding:0.75rem 1.75rem;position:sticky;top:0;z-index:1000;display:flex;align-items:center;justify-content:space-between;">
+    <header class="navbar" id="appNavbar">
         <div class="nav-brand">
             <a href="/" style="text-decoration:none;display:flex;align-items:center;gap:0.75rem;">
-                <div style="width:40px;height:40px;background:linear-gradient(135deg,#38bdf8,#818cf8);border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:1.4rem;">📰</div>
-                <div>
-                    <span style="font-size:1.15rem;font-weight:800;color:#fff;">ePaper<span style="background:linear-gradient(135deg,#38bdf8,#818cf8);-webkit-background-clip:text;-webkit-text-fill-color:transparent;">Harvester</span></span>
-                    <span style="display:block;font-size:0.7rem;color:#94a3b8;font-weight:600;">v2.0 • Intelligence Suite</span>
+                <div class="logo-icon">📰</div>
+                <div class="brand-text">
+                    <span class="brand-title">ePaper<span class="gradient-text">Harvester</span></span>
+                    <span class="brand-badge">v2.0 &bull; Intelligence Suite</span>
                 </div>
             </a>
         </div>
@@ -504,7 +504,7 @@
         <nav class="nav-links">
             <a href="/" class="nav-link">
                 <span class="nav-icon">📰</span>
-                <span>Catalog & Harvest</span>
+                <span>Catalog &amp; Harvest</span>
             </a>
             <a href="/upload" class="nav-link">
                 <span class="nav-icon">📄</span>
@@ -520,13 +520,17 @@
             </a>
         </nav>
 
-        <div style="display:flex;align-items:center;gap:1rem;">
-            <div style="display:flex;align-items:center;gap:0.5rem;background:rgba(30,41,59,0.7);padding:0.35rem 0.8rem;border-radius:20px;font-size:0.78rem;border:1px solid rgba(255,255,255,0.1);">
-                <span style="width:8px;height:8px;border-radius:50%;background:#10b981;box-shadow:0 0 8px #10b981;"></span>
-                <span style="color:#94a3b8;">Search Index Ready</span>
+        <div class="nav-status-group">
+            <div class="live-pill">
+                <span class="pulse-dot"></span>
+                <span>Search Index Ready</span>
             </div>
-            <div id="clockDisplay" style="font-family:'JetBrains Mono',monospace;font-size:0.82rem;color:#38bdf8;font-weight:600;">00:00:00 IST</div>
+            <div id="clockDisplay" class="clock-display">00:00:00 IST</div>
+            <button class="theme-toggle" id="themeToggleBtn" title="Toggle light/dark mode" aria-label="Toggle theme" onclick="toggleTheme()">🌙</button>
         </div>
+        <button class="nav-hamburger" id="navHamburger" aria-label="Open navigation menu" onclick="toggleMobileNav()">
+            <span></span><span></span><span></span>
+        </button>
     </header>
 
     <!-- Main Container -->
@@ -1331,5 +1335,41 @@
     }
     </script>
 
+    <!-- Site Footer -->
+    <footer class="site-footer">
+        <div class="footer-inner">
+            <span class="footer-brand">ePaper<span class="gradient-text">Harvester</span></span>
+            <nav class="footer-links" aria-label="Footer navigation">
+                <a href="/">Catalog</a>
+                <a href="/upload">PDF Harvester</a>
+                <a href="/inbox">Inbox</a>
+                <a href="/search">Search</a>
+            </nav>
+            <span class="footer-copy">&copy; 2026 ePaper Harvester v2.0</span>
+        </div>
+    </footer>
+
+    <script>
+    (function initTheme() {
+        const saved = localStorage.getItem('epaper-theme') || 'dark';
+        document.documentElement.setAttribute('data-theme', saved);
+        document.body.classList.toggle('dark-theme', saved === 'dark');
+        const btn = document.getElementById('themeToggleBtn');
+        if (btn) btn.textContent = saved === 'dark' ? '☀️' : '🌙';
+    })();
+    function toggleTheme() {
+        const current = document.documentElement.getAttribute('data-theme') || 'dark';
+        const next = current === 'dark' ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', next);
+        document.body.classList.toggle('dark-theme', next === 'dark');
+        localStorage.setItem('epaper-theme', next);
+        const btn = document.getElementById('themeToggleBtn');
+        if (btn) btn.textContent = next === 'dark' ? '☀️' : '🌙';
+    }
+    function toggleMobileNav() {
+        const nav = document.querySelector('.nav-links');
+        if (nav) nav.classList.toggle('open');
+    }
+    </script>
 </body>
 </html>

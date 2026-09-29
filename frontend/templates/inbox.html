@@ -1,15 +1,15 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Inbox Workflow Automation & Clipping Ingestion | ePaper Harvester</title>
     <meta name="description" content="Autonomous IMAP Inbox Monitor, Real-Time Mailbox Feed, Rule-Based Newspaper Extraction, OCR & Multi-Language Translation.">
-    <!-- Google Fonts: Outfit and JetBrains Mono -->
+    <!-- Editorial fonts: Playfair Display + Inter + JetBrains Mono -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Outfit:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/css/style.css?v=2.5">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Playfair+Display:ital,wght@0,600;0,700;0,800;1,600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/css/style.css?v=3.0">
     <style>
         .nav-links {
             display: inline-flex;
@@ -196,10 +196,14 @@
                 <span id="wsStatusText">Live Sync</span>
             </div>
             <div class="clock-display" id="istClockDisplay">00:00:00 IST</div>
-            <button class="btn btn-sm btn-outline" id="btnRunEmailDiagnostics" style="border-color:rgba(245,158,11,0.5);color:#f59e0b;" title="Run SMTP & IMAP Diagnostics">
+            <button class="btn btn-sm btn-outline" id="btnRunEmailDiagnostics" style="border-color:rgba(245,158,11,0.5);color:#f59e0b;" title="Run SMTP &amp; IMAP Diagnostics">
                 🩺 Diagnostics
             </button>
+            <button class="theme-toggle" id="themeToggleBtn" title="Toggle light/dark mode" aria-label="Toggle theme" onclick="toggleTheme()">🌙</button>
         </div>
+        <button class="nav-hamburger" id="navHamburger" aria-label="Open navigation menu" onclick="toggleMobileNav()">
+            <span></span><span></span><span></span>
+        </button>
     </header>
 
     <!-- Main App Layout -->
@@ -418,5 +422,42 @@
 
     <!-- Inbox Page Dedicated JS -->
     <script src="/static/js/inbox.js"></script>
+
+    <!-- Site Footer -->
+    <footer class="site-footer">
+        <div class="footer-inner">
+            <span class="footer-brand">ePaper<span class="gradient-text">Harvester</span></span>
+            <nav class="footer-links" aria-label="Footer navigation">
+                <a href="/">Catalog</a>
+                <a href="/upload">PDF Harvester</a>
+                <a href="/inbox">Inbox</a>
+                <a href="/search">Search</a>
+            </nav>
+            <span class="footer-copy">&copy; 2026 ePaper Harvester v2.0</span>
+        </div>
+    </footer>
+
+    <script>
+    (function initTheme() {
+        const saved = localStorage.getItem('epaper-theme') || 'dark';
+        document.documentElement.setAttribute('data-theme', saved);
+        document.body.classList.toggle('dark-theme', saved === 'dark');
+        const btn = document.getElementById('themeToggleBtn');
+        if (btn) btn.textContent = saved === 'dark' ? '☀️' : '🌙';
+    })();
+    function toggleTheme() {
+        const current = document.documentElement.getAttribute('data-theme') || 'dark';
+        const next = current === 'dark' ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', next);
+        document.body.classList.toggle('dark-theme', next === 'dark');
+        localStorage.setItem('epaper-theme', next);
+        const btn = document.getElementById('themeToggleBtn');
+        if (btn) btn.textContent = next === 'dark' ? '☀️' : '🌙';
+    }
+    function toggleMobileNav() {
+        const nav = document.querySelector('.nav-links');
+        if (nav) nav.classList.toggle('open');
+    }
+    </script>
 </body>
 </html>
