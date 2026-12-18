@@ -379,7 +379,7 @@ Refer to [`DEPLOYMENT_RENDER.md`](file:///d:/Projects/EPaper-Harvester-VEE/DEPLO
 **Kumaresan B**
 
 [![GitHub](https://img.shields.io/badge/GitHub-Kumaresan--31-181717?style=flat&logo=github)](https://github.com/Kumaresan-31)
-[![Email](https://img.shields.io/badge/Email-kumaresanb312007%40gmail.com-D14836?style=flat&logo=gmail&logoColor=white)](mailto:kumaresanb312007@gmail.com)
+[![Email](https://img.shields.io/badge/Email-kumaresanb2007%40gmail.com-D14836?style=flat&logo=gmail&logoColor=white)](mailto:kumaresanb2007@gmail.com)
 
 ⭐ **If you find this project impressive or useful, please consider giving it a star on GitHub!**
 
