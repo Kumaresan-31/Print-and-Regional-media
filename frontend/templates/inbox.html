@@ -420,6 +420,72 @@
         </div>
     </div>
 
+    <!-- Email Alert Dispatch Modal -->
+    <div class="modal-backdrop" id="shareEmailModal">
+        <div class="modal-dialog modal-glass" style="max-width:620px;">
+            <div class="modal-header">
+                <div class="modal-title-group">
+                    <h3 class="modal-title" style="display:flex;align-items:center;gap:0.5rem;color:#38bdf8;">
+                        📧 Dispatch Newspaper Clipping Alert
+                    </h3>
+                    <div class="modal-subtitle">
+                        Send OCR text, translated English stories, and original clipping to recipient emails
+                    </div>
+                </div>
+                <button class="btn-close" id="btnCloseShareEmailModal">✕</button>
+            </div>
+
+            <div class="modal-body" style="padding:1.5rem;">
+                <input type="hidden" id="shareClippingId">
+
+                <!-- Target Clipping Card Preview -->
+                <div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);border-radius:var(--radius-sm);padding:0.85rem 1rem;margin-bottom:1.25rem;">
+                    <div style="font-size:0.75rem;color:var(--text-muted);text-transform:uppercase;font-weight:700;">Selected Clipping</div>
+                    <div id="shareClippingTitlePreview" style="font-size:0.95rem;font-weight:700;color:var(--text-primary);margin:0.25rem 0;">...</div>
+                    <div id="shareClippingMetaPreview" style="font-size:0.8rem;color:var(--text-secondary);">...</div>
+                </div>
+
+                <!-- Recipient Emails Input -->
+                <div style="margin-bottom:1.25rem;">
+                    <label style="display:block;font-size:0.85rem;font-weight:700;color:var(--text-primary);margin-bottom:0.4rem;">
+                        Recipient Email Address(es) <span style="color:#ef4444;">*</span>
+                    </label>
+                    <input type="text" id="shareRecipientEmails" class="form-control" placeholder="e.g. colleague@news.com, editor@press.org" style="width:100%;padding:0.7rem 0.9rem;border-radius:var(--radius-sm);background:rgba(15,23,42,0.8);border:1px solid rgba(255,255,255,0.15);color:#fff;font-size:0.9rem;" value="cuttyknowledge2006@gmail.com">
+                    <div style="font-size:0.75rem;color:var(--text-muted);margin-top:0.3rem;">
+                        💡 You can specify multiple emails separated by commas or semicolons.
+                    </div>
+                </div>
+
+                <!-- Custom Personal Note -->
+                <div style="margin-bottom:1.25rem;">
+                    <label style="display:block;font-size:0.85rem;font-weight:700;color:var(--text-primary);margin-bottom:0.4rem;">
+                        Personal Note / Memo (Optional)
+                    </label>
+                    <textarea id="shareCustomNote" rows="3" class="form-control" placeholder="Add an executive summary or instructions for the recipients..." style="width:100%;padding:0.7rem 0.9rem;border-radius:var(--radius-sm);background:rgba(15,23,42,0.8);border:1px solid rgba(255,255,255,0.15);color:#fff;font-size:0.88rem;resize:vertical;"></textarea>
+                </div>
+
+                <!-- Attachment Toggle -->
+                <div style="display:flex;align-items:center;gap:0.6rem;margin-bottom:1.5rem;background:rgba(255,255,255,0.02);padding:0.75rem;border-radius:var(--radius-sm);">
+                    <input type="checkbox" id="shareAttachOriginal" checked style="width:18px;height:18px;accent-color:#38bdf8;cursor:pointer;">
+                    <label for="shareAttachOriginal" style="font-size:0.88rem;color:var(--text-primary);cursor:pointer;margin:0;">
+                        Attach original newspaper document (.pdf / high-res clipping)
+                    </label>
+                </div>
+
+                <!-- Status Feedback -->
+                <div id="shareEmailStatus" style="display:none;margin-bottom:1rem;padding:0.75rem;border-radius:var(--radius-sm);font-size:0.85rem;"></div>
+
+                <!-- Modal Actions -->
+                <div style="display:flex;justify-content:flex-end;gap:0.75rem;">
+                    <button class="btn btn-outline" id="btnCancelShareEmail">Cancel</button>
+                    <button class="btn btn-primary glow-button" id="btnConfirmSendEmail" style="background:#38bdf8;border-color:#38bdf8;color:#0f172a;font-weight:700;">
+                        🚀 Send Alert Now
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- Inbox Page Dedicated JS -->
     <script src="/static/js/inbox.js"></script>
 

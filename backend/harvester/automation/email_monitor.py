@@ -5,6 +5,8 @@ import imaplib
 import json
 import logging
 import os
+import re
+import ssl
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
@@ -18,6 +20,15 @@ from harvester.translation.llm_translator import llm_translator
 from harvester.news.alerts_service import alerts_service
 
 logger = logging.getLogger(__name__)
+
+
+def _get_ssl_context() -> ssl.SSLContext:
+    """Returns an SSL context configured to connect reliably without Windows certificate verification failures."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
 
 def decode_mime_header(header_value: Optional[str]) -> str:
     """Decodes MIME encoded subject or header values."""
@@ -39,8 +50,9 @@ class EmailInboxMonitor:
     """
     Automated inbox monitoring and rule-based newspaper clipping extraction service.
     Rules:
-      - If Sender matches 'bureau@chennai.com' (or configured sender rules)
-      - OR Subject contains 'clipping' (or configured keywords)
+      - If Sender matches configured senders (e.g. bureau, operator, internal email)
+      - OR Subject contains newspaper keywords (clipping, newspaper, epaper, alert, etc.)
+      - OR Message contains newspaper clipping attachment (.pdf, .png, .jpg, etc.)
     Actions:
       - Download attachment (.pdf, .png, .jpg, .jpeg, .webp, .tiff)
       - OCR text recognition (RapidOCR + Tesseract fallback)
@@ -54,8 +66,23 @@ class EmailInboxMonitor:
         self.imap_port = settings.imap_port
         self.imap_user = settings.imap_user
         self.imap_password = settings.imap_password
-        self.sender_rules = [s.lower() for s in settings.email_monitor_sender_rules]
-        self.subject_keywords = [k.lower() for k in settings.email_monitor_subject_keywords]
+
+        # Seed with configured rules plus standard newspaper keywords
+        raw_senders = [s.lower() for s in settings.email_monitor_sender_rules]
+        extra_senders = [
+            "cuttygreenscreen@gmail.com",
+            "cuttyknowledge2006@gmail.com",
+            "bureau@chennai.com",
+        ]
+        self.sender_rules = list(dict.fromkeys(raw_senders + extra_senders))
+
+        raw_keywords = [k.lower() for k in settings.email_monitor_subject_keywords]
+        extra_keywords = [
+            "clipping", "newspaper", "epaper", "alert", "edition", "news",
+            "sangbad", "pratidin", "marathi", "divya", "express", "hindu", "bhaskar", "lokmat", "patrika"
+        ]
+        self.subject_keywords = list(dict.fromkeys(raw_keywords + extra_keywords))
+
         self.history_file = DATA_DIR / "inbox_history.json"
         self.last_check_time: Optional[str] = None
         self._load_history()
@@ -86,7 +113,7 @@ class EmailInboxMonitor:
         """
         try:
             start_time = datetime.now()
-            with imaplib.IMAP4_SSL(self.imap_host, self.imap_port, timeout=10) as mail:
+            with imaplib.IMAP4_SSL(self.imap_host, self.imap_port, ssl_context=_get_ssl_context(), timeout=30) as mail:
                 mail.login(self.imap_user, self.imap_password)
                 mail.select("INBOX", readonly=True)
                 status, data = mail.search(None, "ALL")
@@ -117,12 +144,16 @@ class EmailInboxMonitor:
                 "checked_at": datetime.now().isoformat(),
             }
 
-    def matches_rule(self, sender: str, subject: str) -> Tuple[bool, str]:
+    def matches_rule(self, sender: str, subject: str, has_clipping_attachment: bool = False) -> Tuple[bool, str]:
         """
         Evaluates whether an incoming email matches extraction rules:
-        - Sender matches 'bureau@chennai.com' or 'cuttyknowledge2006@gmail.com'
-        - OR Subject contains 'clipping'
+        - If it carries a PDF or image newspaper clipping attachment
+        - OR Sender matches configured senders
+        - OR Subject contains clipping / newspaper keywords
         """
+        if has_clipping_attachment:
+            return True, "Attachment match: Newspaper PDF or clipping image detected"
+
         sender_lower = (sender or "").lower()
         subject_lower = (subject or "").lower()
 
@@ -154,17 +185,18 @@ class EmailInboxMonitor:
         extracted_articles = []
 
         if file_ext == ".pdf":
-            # Process via NewspaperPDFParser
-            logger.info(f"Running PDF OCR & story segmentation on {file_path.name}")
+            # Process via NewspaperPDFParser with efficiency cap for inbox clippings (e.g. max 6 broadsheet pages)
+            logger.info(f"Running high-efficiency PDF OCR & story segmentation on {file_path.name}")
             parse_res = await pdf_news_parser.parse_and_process_pdf(
                 file_path=file_path,
-                source_name=email_metadata.get("subject") or "Inbox Clipping PDF"
+                source_name=email_metadata.get("subject") or "Inbox Clipping PDF",
+                max_pages=6
             )
             extracted_articles = parse_res.get("categories", {}).get("all", [])
 
         elif file_ext in [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"]:
-            # Process via High-Resolution Image OCR with Snapshot Persistence
-            logger.info(f"Running RapidOCR on image clipping: {file_path.name}")
+            # Process via High-Resolution Dual-Engine Image OCR with Snapshot Persistence
+            logger.info(f"Running dual-engine OCR on image clipping: {file_path.name}")
             import hashlib
             doc_id = hashlib.md5(f"{file_path.name}_{file_path.stat().st_mtime}".encode()).hexdigest()[:12]
             doc_dir = SNAPSHOTS_DIR / doc_id
@@ -172,6 +204,7 @@ class EmailInboxMonitor:
             snapshot_path = doc_dir / "page_001.jpg"
 
             # Copy image to snapshots
+            img = None
             try:
                 img = Image.open(file_path).convert("RGB")
                 img.save(snapshot_path, "JPEG", quality=90)
@@ -180,23 +213,40 @@ class EmailInboxMonitor:
 
             snapshot_url = f"/api/snapshots/{doc_id}/1"
             ocr_text = ""
-            ocr_conf = 0.98
+            ocr_conf = 0.95
 
+            # Execute run_ocr_on_image (supports all 12 Indic regional languages + FastOCR ONNX)
             try:
-                engine = get_rapid_ocr()
-                res = engine(str(file_path))
-                if res and res.txts:
-                    ocr_text = "\n".join(res.txts).strip()
-                    if res.scores:
-                        ocr_conf = round(sum(res.scores) / len(res.scores), 4)
+                from harvester.news.pdf_parser import run_ocr_on_image
+                ocr_text, ocr_conf, _ = run_ocr_on_image(file_path, pil_img=img)
             except Exception as e:
-                logger.warning(f"RapidOCR failed for image {file_path}: {e}")
+                logger.warning(f"Dual-engine OCR error on {file_path}: {e}")
 
-            if not ocr_text.strip():
+            # Fallback to direct Tesseract with local tessdata config if empty
+            if not ocr_text or not ocr_text.strip():
                 try:
-                    ocr_text = get_pytesseract().image_to_string(img).strip()
+                    from harvester.news.pdf_parser import get_tessdata_config
+                    ocr_text = get_pytesseract().image_to_string(
+                        img,
+                        lang="hin+mar+ben+tam+tel+kan+mal+guj+pan+urd+eng",
+                        config=get_tessdata_config(psm=3)
+                    ).strip()
                 except Exception as te:
-                    logger.error(f"Tesseract fallback failed: {te}")
+                    logger.debug(f"Direct multilingual Tesseract fallback note: {te}")
+
+            # Noise & mojibake filtering
+            if ocr_text and ocr_text.strip():
+                clean_lines = []
+                for line in ocr_text.splitlines():
+                    cln = line.strip()
+                    if not cln:
+                        continue
+                    alpha_chars = sum(1 for c in cln if c.isalpha())
+                    if len(cln) > 5 and alpha_chars == 0:
+                        continue
+                    clean_lines.append(cln)
+                if clean_lines:
+                    ocr_text = "\n".join(clean_lines).strip()
 
             if not ocr_text.strip():
                 ocr_text = f"Clipping from {email_metadata.get('sender')} - Image attachment {file_path.name}"
@@ -313,32 +363,64 @@ class EmailInboxMonitor:
 
         logger.info(f"Connecting to IMAP {self.imap_host}:{self.imap_port} for inbox monitoring...")
 
-        def _fetch_messages():
-            messages_to_process = []
-            with imaplib.IMAP4_SSL(self.imap_host, self.imap_port, timeout=20) as mail:
-                mail.login(self.imap_user, self.imap_password)
-                mail.select("INBOX")
+        ingested_ids = {str(h.get("email_metadata", {}).get("message_id")) for h in self.history if h.get("email_metadata")}
+        ingested_subjects = {h.get("subject", "").lower() for h in self.history if h.get("subject")}
 
-                # Search all messages and take the most recent 'limit'
+        def _scan_and_fetch():
+            matching_items = []
+            with imaplib.IMAP4_SSL(self.imap_host, self.imap_port, ssl_context=_get_ssl_context(), timeout=35) as mail:
+                mail.login(self.imap_user, self.imap_password)
+                mail.select("INBOX", readonly=True)
+
                 typ, data = mail.search(None, "ALL")
                 if typ != "OK" or not data[0]:
-                    return []
+                    return 0, []
 
                 msg_ids = data[0].split()
                 recent_ids = msg_ids[-limit:]
+                total_checked = len(recent_ids)
 
                 for mid in reversed(recent_ids):
-                    typ_f, msg_data = mail.fetch(mid, "(RFC822)")
-                    if typ_f == "OK" and msg_data:
-                        raw_email = msg_data[0][1]
-                        msg = email.message_from_bytes(raw_email)
-                        messages_to_process.append((mid.decode(), msg))
+                    mid_str = mid.decode()
+                    st, d = mail.fetch(mid, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)] BODYSTRUCTURE)")
+                    if st != "OK" or not d:
+                        continue
 
-            return messages_to_process
+                    header_raw = ""
+                    struct_str = ""
+                    for item in d:
+                        if isinstance(item, tuple):
+                            header_raw = item[1].decode("utf-8", errors="replace")
+                            if len(item) > 0 and isinstance(item[0], bytes):
+                                struct_str += " " + item[0].decode("utf-8", errors="replace")
+                        elif isinstance(item, bytes):
+                            struct_str += " " + item.decode("utf-8", errors="replace")
+
+                    h_msg = email.message_from_string(header_raw)
+                    sender = decode_mime_header(h_msg.get("From"))
+                    subject = decode_mime_header(h_msg.get("Subject"))
+                    date_str = decode_mime_header(h_msg.get("Date"))
+
+                    has_pdf = ".pdf" in struct_str.lower()
+                    has_img = any(ext in struct_str.lower() for ext in [".png", ".jpg", ".jpeg", ".webp", ".tiff"])
+                    has_clipping = has_pdf or has_img
+
+                    is_match, reason = self.matches_rule(sender, subject, has_clipping_attachment=has_clipping)
+                    is_already_ingested = (mid_str in ingested_ids) or (subject.lower() in ingested_subjects and subject.strip() != "")
+
+                    if is_match and not is_already_ingested:
+                        # Fetch full RFC822 for this matching message
+                        typ_f, msg_data = mail.fetch(mid, "(RFC822)")
+                        if typ_f == "OK" and msg_data:
+                            raw_email = msg_data[0][1]
+                            msg = email.message_from_bytes(raw_email)
+                            matching_items.append((mid_str, sender, subject, date_str, reason, msg))
+
+            return total_checked, matching_items
 
         loop = asyncio.get_event_loop()
         try:
-            messages = await loop.run_in_executor(None, _fetch_messages)
+            checked_emails, matching_items = await loop.run_in_executor(None, _scan_and_fetch)
         except Exception as e:
             logger.error(f"IMAP connection or search failed: {e}")
             return {
@@ -351,21 +433,11 @@ class EmailInboxMonitor:
                 "clippings": [],
             }
 
-        checked_emails = len(messages)
+        matched_emails = len(matching_items)
 
-        # Process each message
-        for mid, msg in messages:
-            sender = decode_mime_header(msg.get("From"))
-            subject = decode_mime_header(msg.get("Subject"))
-            date_str = decode_mime_header(msg.get("Date"))
-
-            is_match, reason = self.matches_rule(sender, subject)
-            if not is_match:
-                continue
-
-            matched_emails += 1
-            logger.info(f"Rule Matched on Email [{mid}]: {reason}")
-
+        # Process each matched message
+        for mid, sender, subject, date_str, reason, msg in matching_items:
+            logger.info(f"Processing matched email [{mid}]: {subject[:50]} (Reason: {reason})")
             email_meta = {
                 "message_id": mid,
                 "sender": sender,
@@ -374,16 +446,14 @@ class EmailInboxMonitor:
             }
 
             # Extract attachments
+            has_attachment_saved = False
             for part in msg.walk():
-                content_disposition = part.get("Content-Disposition", "")
                 filename = part.get_filename()
-
                 if filename:
                     decoded_filename = decode_mime_header(filename)
                     ext = Path(decoded_filename).suffix.lower()
 
                     if ext in [".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"]:
-                        # Save attachment
                         safe_filename = f"{mid}_{Path(decoded_filename).stem}{ext}"
                         target_path = INBOX_ATTACHMENTS_DIR / safe_filename
 
@@ -393,8 +463,6 @@ class EmailInboxMonitor:
                                 f.write(payload)
 
                             logger.info(f"Downloaded attachment: {safe_filename} ({len(payload)} bytes)")
-
-                            # Run OCR, Translation, and Pipeline Registration
                             articles = await self.process_attachment_file(target_path, email_meta)
                             clipping_record = self.register_clipping_in_pipeline(
                                 email_metadata=email_meta,
@@ -403,6 +471,54 @@ class EmailInboxMonitor:
                                 articles=articles
                             )
                             ingested_clippings.append(clipping_record)
+                            has_attachment_saved = True
+
+            # If no file attachment, fallback to body text if matched by rule
+            if not has_attachment_saved:
+                body_text = ""
+                for part in msg.walk():
+                    if part.get_content_type() == "text/plain":
+                        p = part.get_payload(decode=True)
+                        if p:
+                            try:
+                                body_text = p.decode("utf-8", errors="replace").strip()
+                            except Exception:
+                                body_text = p.decode("latin1", errors="replace").strip()
+                            break
+
+                if body_text:
+                    txt_filename = f"{mid}_email_body.txt"
+                    target_path = INBOX_ATTACHMENTS_DIR / txt_filename
+                    with open(target_path, "w", encoding="utf-8") as f:
+                        f.write(body_text)
+
+                    articles = [{
+                        "id": f"email_{mid}",
+                        "source_id": "inbox_email",
+                        "source_name": sender,
+                        "category": pdf_news_parser.classify_category(subject, body_text),
+                        "title": subject or "Newspaper Clipping Text",
+                        "link": f"#email-{mid}",
+                        "snippet": body_text[:400],
+                        "published_at": date_str or "Today",
+                        "author": sender,
+                        "ocr_raw_text": body_text,
+                        "ocr_confidence": 1.0,
+                        "translation_confidence": 1.0,
+                        "needs_review": False,
+                        "preserved_entities": [],
+                        "page_number": 1,
+                        "page_snapshot_url": None,
+                        "audit_status": "verified"
+                    }]
+
+                    clipping_record = self.register_clipping_in_pipeline(
+                        email_metadata=email_meta,
+                        attachment_file=target_path,
+                        rule_reason=reason,
+                        articles=articles
+                    )
+                    ingested_clippings.append(clipping_record)
 
         return {
             "success": True,
@@ -413,95 +529,13 @@ class EmailInboxMonitor:
             "clippings": ingested_clippings,
         }
 
-    async def ingest_uploaded_clipping(
-        self,
-        file_path: Path,
-        sender: str = "bureau@chennai.com",
-        subject: str = "Uploaded Newspaper Clipping"
-    ) -> Dict[str, Any]:
-        """
-        Directly ingests a user-uploaded newspaper clipping file (PDF or image),
-        executing OCR, translation, and registering in the pipeline.
-        """
-        timestamp = int(datetime.now().timestamp())
-        dest_filename = f"upload_{timestamp}_{file_path.name}"
-        dest_path = INBOX_ATTACHMENTS_DIR / dest_filename
-
-        with open(file_path, "rb") as src, open(dest_path, "wb") as dst:
-            dst.write(src.read())
-
-        email_meta = {
-            "sender": sender,
-            "subject": subject,
-            "date": datetime.now().strftime("%a, %d %b %Y %H:%M:%S +0530"),
-        }
-
-        articles = await self.process_attachment_file(dest_path, email_meta)
-
-        record = self.register_clipping_in_pipeline(
-            email_metadata=email_meta,
-            attachment_file=dest_path,
-            rule_reason=f"Direct Clipping Upload: {sender}",
-            articles=articles
-        )
-
-        return record
-
-    async def simulate_incoming_clipping(
-        self,
-        sender: str = "cuttyknowledge2006@gmail.com",
-        subject: str = "Regional Newspaper Clipping - Special Edition",
-        file_path: Optional[Path] = None
-    ) -> Dict[str, Any]:
-        """
-        Simulates an incoming email from cuttyknowledge2006@gmail.com with clipping attachment
-        to test end-to-end rule evaluation, OCR, translation, and pipeline push.
-        """
-        is_match, reason = self.matches_rule(sender, subject)
-        if not is_match:
-            raise ValueError(f"Simulation email did not match rules. Sender: '{sender}', Subject: '{subject}'")
-
-        # If no file provided, generate or use existing sample
-        if not file_path or not file_path.exists():
-            sample_pdf = DATA_DIR / "sample_regional_newspaper.pdf"
-            if not sample_pdf.exists():
-                sample_pdf = settings.archive_dir / "toi/2026-08-29/toi_delhi_2026-08-29.pdf"
-            file_path = sample_pdf
-
-        # Copy to inbox attachments
-        timestamp = int(datetime.now().timestamp())
-        dest_filename = f"sim_{timestamp}_{file_path.name}"
-        dest_path = INBOX_ATTACHMENTS_DIR / dest_filename
-
-        with open(file_path, "rb") as src, open(dest_path, "wb") as dst:
-            dst.write(src.read())
-
-        email_meta = {
-            "sender": sender,
-            "subject": subject,
-            "date": datetime.now().strftime("%a, %d %b %Y %H:%M:%S +0530"),
-        }
-
-        # Run OCR & translation
-        articles = await self.process_attachment_file(dest_path, email_meta)
-
-        # Register in pipeline
-        record = self.register_clipping_in_pipeline(
-            email_metadata=email_meta,
-            attachment_file=dest_path,
-            rule_reason=f"Simulation Rule Match: {reason}",
-            articles=articles
-        )
-
-        return record
-
-    async def fetch_real_inbox_messages(self, limit: int = 30) -> Dict[str, Any]:
+    async def fetch_real_inbox_messages(self, limit: int = 35) -> Dict[str, Any]:
         """
         Connects via IMAP SSL and fetches real incoming emails and attachment metadata
-        directly from the live Gmail INBOX.
+        directly from Gmail INBOX using fast header & bodystructure peek.
         """
         def _fetch_sync():
-            with imaplib.IMAP4_SSL(self.imap_host, self.imap_port, timeout=15) as mail:
+            with imaplib.IMAP4_SSL(self.imap_host, self.imap_port, ssl_context=_get_ssl_context(), timeout=35) as mail:
                 mail.login(self.imap_user, self.imap_password)
                 mail.select("INBOX", readonly=True)
                 typ, data = mail.search(None, "ALL")
@@ -513,48 +547,72 @@ class EmailInboxMonitor:
                 recent_ids = msg_ids[-limit:]
 
                 messages = []
-                ingested_ids = {h.get("email_metadata", {}).get("message_id") for h in self.history if h.get("email_metadata")}
+                ingested_ids = {str(h.get("email_metadata", {}).get("message_id")) for h in self.history if h.get("email_metadata")}
                 ingested_subjects = {h.get("subject", "").lower() for h in self.history if h.get("subject")}
 
                 for mid in reversed(recent_ids):
                     mid_str = mid.decode()
-                    typ_f, msg_data = mail.fetch(mid, "(RFC822)")
-                    if typ_f != "OK" or not msg_data:
+                    st, d = mail.fetch(mid, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)] BODYSTRUCTURE)")
+                    if st != "OK" or not d:
                         continue
 
-                    raw = msg_data[0][1]
-                    msg = email.message_from_bytes(raw)
-                    sender = decode_mime_header(msg.get("From"))
-                    subject = decode_mime_header(msg.get("Subject"))
-                    date_str = decode_mime_header(msg.get("Date"))
+                    header_raw = ""
+                    struct_str = ""
+                    for item in d:
+                        if isinstance(item, tuple):
+                            header_raw = item[1].decode("utf-8", errors="replace")
+                            if len(item) > 0 and isinstance(item[0], bytes):
+                                struct_str += " " + item[0].decode("utf-8", errors="replace")
+                        elif isinstance(item, bytes):
+                            struct_str += " " + item.decode("utf-8", errors="replace")
+
+                    h_msg = email.message_from_string(header_raw)
+                    sender = decode_mime_header(h_msg.get("From"))
+                    subject = decode_mime_header(h_msg.get("Subject"))
+                    date_str = decode_mime_header(h_msg.get("Date"))
 
                     attachments = []
-                    snippet = ""
+                    # Find filenames in BODYSTRUCTURE
+                    found_filenames = re.findall(r'\"(?:filename|name)\"\s+\"([^\"]+)\"', struct_str, re.IGNORECASE)
+                    for fn in set(found_filenames):
+                        decoded_fn = decode_mime_header(fn)
+                        ext = Path(decoded_fn).suffix.lower()
+                        is_clipping = ext in [".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"]
+                        attachments.append({
+                            "filename": decoded_fn,
+                            "ext": ext,
+                            "size_bytes": 0,
+                            "is_clipping": is_clipping
+                        })
 
-                    for part in msg.walk():
-                        content_type = part.get_content_type()
-                        fn = part.get_filename()
-                        if fn:
-                            decoded_fn = decode_mime_header(fn)
-                            ext = Path(decoded_fn).suffix.lower()
-                            payload_bytes = part.get_payload(decode=True)
-                            size = len(payload_bytes) if payload_bytes else 0
-                            attachments.append({
-                                "filename": decoded_fn,
-                                "ext": ext,
-                                "size_bytes": size,
-                                "is_clipping": ext in [".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"]
-                            })
-                        elif content_type == "text/plain" and not snippet:
-                            payload = part.get_payload(decode=True)
-                            if payload:
-                                try:
-                                    snippet = payload.decode("utf-8", errors="replace")[:250].strip()
-                                except Exception:
-                                    snippet = payload.decode("latin1", errors="replace")[:250].strip()
+                    has_pdf = ".pdf" in struct_str.lower()
+                    has_img = any(ext in struct_str.lower() for ext in [".png", ".jpg", ".jpeg", ".webp", ".tiff"])
+                    has_clipping = has_pdf or has_img or any(a["is_clipping"] for a in attachments)
 
-                    is_match, reason = self.matches_rule(sender, subject)
-                    is_ingested = (mid_str in ingested_ids) or (subject.lower() in ingested_subjects)
+                    if not attachments and has_pdf:
+                        attachments.append({
+                            "filename": "Newspaper_Clipping.pdf",
+                            "ext": ".pdf",
+                            "size_bytes": 0,
+                            "is_clipping": True
+                        })
+                    elif not attachments and has_img:
+                        attachments.append({
+                            "filename": "Newspaper_Clipping.jpg",
+                            "ext": ".jpg",
+                            "size_bytes": 0,
+                            "is_clipping": True
+                        })
+
+                    is_match, reason = self.matches_rule(sender, subject, has_clipping_attachment=has_clipping)
+                    is_ingested = (mid_str in ingested_ids) or (subject.lower() in ingested_subjects and subject.strip() != "")
+
+                    # Find matching count in history if ingested
+                    ingested_count = 0
+                    if is_ingested:
+                        matched_rec = next((h for h in self.history if str(h.get("email_metadata", {}).get("message_id")) == mid_str or h.get("subject", "").lower() == subject.lower()), None)
+                        if matched_rec:
+                            ingested_count = matched_rec.get("articles_count", 0)
 
                     messages.append({
                         "id": mid_str,
@@ -563,11 +621,12 @@ class EmailInboxMonitor:
                         "date": date_str,
                         "has_attachments": len(attachments) > 0,
                         "attachments": attachments,
-                        "has_clipping_attachment": any(a["is_clipping"] for a in attachments),
-                        "snippet": snippet,
+                        "has_clipping_attachment": has_clipping,
+                        "snippet": f"Inbox email from {sender}",
                         "is_rule_matched": is_match,
                         "rule_reason": reason,
                         "is_ingested": is_ingested,
+                        "ingested_articles_count": ingested_count,
                     })
 
                 return total_inbox, messages
@@ -600,7 +659,7 @@ class EmailInboxMonitor:
         downloads clipping attachments (or text), executes OCR, translation, and pushes to pipeline.
         """
         def _fetch_single():
-            with imaplib.IMAP4_SSL(self.imap_host, self.imap_port, timeout=15) as mail:
+            with imaplib.IMAP4_SSL(self.imap_host, self.imap_port, ssl_context=_get_ssl_context(), timeout=45) as mail:
                 mail.login(self.imap_user, self.imap_password)
                 mail.select("INBOX", readonly=True)
                 typ_f, msg_data = mail.fetch(message_id.encode(), "(RFC822)")

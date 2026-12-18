@@ -548,7 +548,7 @@ async def upload_and_parse_newspaper(
         ext_str = ", ".join(ALLOWED_DOC_EXTENSIONS)
         raise HTTPException(status_code=400, detail=f"Unsupported file format. Supported formats: {ext_str}")
 
-    upload_dir = Path("data/uploads")
+    upload_dir = (BASE_DIR / "data" / "uploads").resolve()
     upload_dir.mkdir(parents=True, exist_ok=True)
     clean_name = re.sub(r'[^a-zA-Z0-9_.-]', '_', file.filename)
     temp_file_path = upload_dir / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{clean_name}"
@@ -563,7 +563,8 @@ async def upload_and_parse_newspaper(
 
         parsed_data = await pdf_news_parser.parse_and_process_pdf(
             file_path=temp_file_path,
-            source_name=effective_source
+            source_name=effective_source,
+            use_dedicated_executor=True,
         )
 
         # Generate critical alerts for high-priority stories
@@ -599,13 +600,17 @@ async def _execute_hardcopy_job(
             "file_name": filename or "document.pdf",
         })
 
+    def _status_cb(step_text: str, pct: int):
+        hardcopy_manager.update_job_status(job_id, step_text, pct)
+
     try:
         batch_result = await pdf_news_parser.parse_and_process_pdf_batch(
             file_paths=saved_paths,
             source_names=file_names,
             max_pages_per_doc=None,  # Process every page from start to finish
             max_concurrency=4,
-            progress_callback=_progress_cb
+            progress_callback=_progress_cb,
+            status_callback=_status_cb,
         )
         hardcopy_manager.complete_job(job_id, batch_result)
 
@@ -629,11 +634,11 @@ async def _execute_hardcopy_job(
 
         if channels:
             articles = batch_result.get("articles", [])
-            custom_rec = recipient_email if "email" in channels else custom_recipient_phone
             await hardcopy_manager.dispatch_alerts(
                 articles=articles,
                 channels=channels,
-                custom_recipient=custom_rec,
+                recipient_email=recipient_email,
+                recipient_phone=custom_recipient_phone,
                 job_summary=batch_result.get("summary")
             )
     except Exception as e:
@@ -1255,7 +1260,8 @@ async def share_alert_whatsapp(alert_id: str, req: Optional[ShareAlertWhatsAppRe
                 status_code=400,
                 detail="No registered WhatsApp chats configured. Please register a chat ID or provide a target chat."
             )
-        raise HTTPException(status_code=502, detail="Failed to deliver alert to WhatsApp Green API.")
+        err_detail = whatsapp_service.last_error or "Failed to deliver alert to WhatsApp Green API."
+        raise HTTPException(status_code=502, detail=err_detail)
 
     # Generate wa.me direct share text
     share_msg = whatsapp_service.format_alert_message(alert)
@@ -1390,6 +1396,71 @@ async def upload_clipping_directly(
     except Exception as e:
         logger.exception(f"Error ingesting uploaded clipping: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to ingest clipping: {str(e)}")
+
+
+class ClippingShareRequest(BaseModel):
+    clipping_id: str
+    recipients: str = ""
+    custom_note: Optional[str] = ""
+    attach_original: Optional[bool] = True
+
+
+@app.post("/api/inbox/share/email")
+async def share_clipping_via_email(request: ClippingShareRequest):
+    """
+    Sends an executive Newspaper Clipping Alert dossier to specified recipient email(s).
+    """
+    clippings = email_inbox_monitor.get_clippings()
+    target_clip = next((c for c in clippings if c.get("id") == request.clipping_id), None)
+    if not target_clip:
+        target_clip = next((c for c in clippings if request.clipping_id in c.get("id", "")), None)
+
+    if not target_clip:
+        raise HTTPException(status_code=404, detail=f"Clipping '{request.clipping_id}' not found.")
+
+    recipient_list = [r.strip() for r in request.recipients.replace(";", ",").split(",") if r.strip()]
+    if not recipient_list:
+        raise HTTPException(status_code=400, detail="Please provide at least one recipient email address.")
+
+    try:
+        res = await news_email_service.send_clipping_alert(
+            clipping_record=target_clip,
+            recipient_emails=recipient_list,
+            custom_note=request.custom_note,
+            attach_original=request.attach_original if request.attach_original is not None else True
+        )
+        return res
+    except Exception as e:
+        logger.exception(f"Error dispatching clipping alert email: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to send email alert: {str(e)}")
+
+
+class UpdateRulesRequest(BaseModel):
+    sender_rules: Optional[List[str]] = None
+    subject_keywords: Optional[List[str]] = None
+
+
+@app.get("/api/inbox/rules")
+def get_inbox_rules():
+    """Returns current sender rules and subject keywords."""
+    return {
+        "sender_rules": email_inbox_monitor.sender_rules,
+        "subject_keywords": email_inbox_monitor.subject_keywords
+    }
+
+
+@app.post("/api/inbox/rules")
+def update_inbox_rules(req: UpdateRulesRequest):
+    """Dynamically updates sender rules and subject keywords."""
+    if req.sender_rules is not None:
+        email_inbox_monitor.sender_rules = [s.lower().strip() for s in req.sender_rules if s.strip()]
+    if req.subject_keywords is not None:
+        email_inbox_monitor.subject_keywords = [k.lower().strip() for k in req.subject_keywords if k.strip()]
+    return {
+        "success": True,
+        "sender_rules": email_inbox_monitor.sender_rules,
+        "subject_keywords": email_inbox_monitor.subject_keywords
+    }
 
 
 
@@ -1700,11 +1771,15 @@ async def pdf_keyword_search(
     if source_ids:
         src_list = [s.strip() for s in source_ids.split(",") if s.strip()]
 
-    results = pdf_search_index.search(
-        keywords=q,
-        source_ids=src_list,
-        date=date,
-        limit=limit,
+    loop = asyncio.get_event_loop()
+    results = await loop.run_in_executor(
+        None,
+        lambda: pdf_search_index.search(
+            keywords=q,
+            source_ids=src_list,
+            date=date,
+            limit=limit,
+        )
     )
     return {
         "query": q,
@@ -1800,14 +1875,21 @@ async def get_pdf_search_crop(
         if pdf_candidate and pdf_candidate.exists():
             try:
                 import pypdfium2 as pdfium
-                pdf_doc = pdfium.PdfDocument(str(pdf_candidate))
-                if 1 <= page_num <= len(pdf_doc):
-                    target_dir = SNAPSHOTS_DIR / (doc_id if doc_id and doc_id != "undefined" else norm_source)
-                    target_dir.mkdir(parents=True, exist_ok=True)
-                    render_file = target_dir / f"page_{page_num:03d}.jpg"
-                    rendered = pdf_doc[page_num - 1].render(scale=1.5).to_pil()
-                    rendered.save(render_file, "JPEG", quality=85)
-                    snap_path = render_file
+                from harvester.news.pdf_parser import _pdfium_lock
+                with _pdfium_lock:
+                    pdf_doc = pdfium.PdfDocument(str(pdf_candidate))
+                    try:
+                        if 1 <= page_num <= len(pdf_doc):
+                            target_dir = SNAPSHOTS_DIR / (doc_id if doc_id and doc_id != "undefined" else norm_source)
+                            target_dir.mkdir(parents=True, exist_ok=True)
+                            render_file = target_dir / f"page_{page_num:03d}.jpg"
+                            page_obj = pdf_doc[page_num - 1]
+                            rendered = page_obj.render(scale=1.5).to_pil()
+                            page_obj.close()
+                            rendered.save(render_file, "JPEG", quality=85)
+                            snap_path = render_file
+                    finally:
+                        pdf_doc.close()
             except Exception as e:
                 logger.warning(f"Could not render page {page_num} on-the-fly from {pdf_candidate}: {e}")
 
@@ -1919,9 +2001,10 @@ async def share_search_pdf_whatsapp(req: ShareWhatsAppRequest):
         raise HTTPException(status_code=404, detail="PDF file not found on server")
 
     caption = req.caption or f"📰 VEE2 ePaper Search Report — {pdf_path.stem}"
-    if req.chat_id:
+    target_chat = req.chat_id or settings.whatsapp_default_chat_id
+    if target_chat:
         ok = await whatsapp_service.send_document(
-            chat_id=req.chat_id,
+            chat_id=target_chat,
             file_path=pdf_path,
             caption=caption
         )
@@ -1936,6 +2019,7 @@ async def share_search_pdf_whatsapp(req: ShareWhatsAppRequest):
         "success": sent_count > 0,
         "recipients_count": sent_count,
         "filename": pdf_path.name,
+        "detail": whatsapp_service.last_error if sent_count <= 0 else None,
         "sent_at": datetime.now().isoformat(),
     }
 

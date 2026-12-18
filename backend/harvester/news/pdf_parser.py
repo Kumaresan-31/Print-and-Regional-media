@@ -37,6 +37,14 @@ TESSERACT_LANGUAGES = "eng+hin+tam+tel+mar+ben+guj+kan+mal+pan+urd"
 _pytesseract = None
 
 
+def get_tessdata_config(psm: int = 3, oem: int = 3) -> str:
+    """Builds Tesseract config string explicitly referencing project tessdata directory."""
+    tess_path = str(LOCAL_TESSDATA).replace("\\", "/") if LOCAL_TESSDATA.exists() else ""
+    if tess_path:
+        return f"--tessdata-dir {tess_path} --oem {oem} --psm {psm}".strip()
+    return f"--oem {oem} --psm {psm}".strip()
+
+
 def get_pytesseract():
     """Load Tesseract only when an OCR operation actually needs it."""
     global _pytesseract
@@ -53,7 +61,9 @@ def get_pytesseract():
 # ──────────────────────────────────────────────────────────────────────────
 _fast_ocr_engine = None
 _fast_ocr_lock = Lock()
-_pdf_executor = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="pdf_worker")
+_pdfium_lock = Lock()
+_pdf_executor = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="pdf_index_worker")
+_hardcopy_pdf_executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="hardcopy_pdf_worker")
 
 
 def get_fast_ocr() -> RapidOCR:
@@ -76,7 +86,11 @@ def get_paddle_ocr(lang: str = "en") -> Optional[Any]:
     return None
 
 
-REGIONAL_TESS_LANGS: Set[str] = {"mal", "tam", "tel", "kan", "ben", "guj", "hin", "mar", "mar+eng", "pan", "urd", "ori"}
+REGIONAL_INDIC_CODES: Set[str] = {"mal", "tam", "tel", "kan", "ben", "guj", "hin", "mar", "pan", "urd", "ori"}
+REGIONAL_TESS_LANGS: Set[str] = {
+    *REGIONAL_INDIC_CODES,
+    *[f"{c}+eng" for c in REGIONAL_INDIC_CODES]
+}
 
 
 def _clean_box_coords(box: Any) -> List[Any]:
@@ -183,7 +197,7 @@ def run_ocr_on_image(
     # ──────────────────────────────────────────────────────────────────────────
     # PRIMARY ENGINE FOR INDIC REGIONAL SCRIPTS: Regional Tesseract OCR with Layout
     # ──────────────────────────────────────────────────────────────────────────
-    if preferred_lang and (preferred_lang in REGIONAL_TESS_LANGS or "mar" in preferred_lang) and pil_img is not None:
+    if preferred_lang and (preferred_lang in REGIONAL_TESS_LANGS or any(k in preferred_lang for k in REGIONAL_INDIC_CODES)) and pil_img is not None:
         try:
             ocr_ready_img = pil_img.convert("RGB")
 
@@ -200,10 +214,10 @@ def run_ocr_on_image(
             lang_arg = preferred_lang
             try:
                 tesseract = get_tesseract()
-                data = tesseract.image_to_data(ocr_ready_img, lang=lang_arg, config="--psm 1", output_type=tesseract.Output.DICT)
+                data = tesseract.image_to_data(ocr_ready_img, lang=lang_arg, config=get_tessdata_config(psm=1), output_type=tesseract.Output.DICT)
             except Exception:
-                    tesseract = get_tesseract()
-                    data = tesseract.image_to_data(ocr_ready_img, lang=lang_arg, config="--psm 3", output_type=tesseract.Output.DICT)
+                tesseract = get_tesseract()
+                data = tesseract.image_to_data(ocr_ready_img, lang=lang_arg, config=get_tessdata_config(psm=3), output_type=tesseract.Output.DICT)
 
             n_boxes = len(data.get("level", []))
             lines_dict: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
@@ -255,9 +269,9 @@ def run_ocr_on_image(
                 })
 
             try:
-                tess_raw = get_tesseract().image_to_string(ocr_ready_img, lang=lang_arg, config="--psm 1")
+                tess_raw = get_tesseract().image_to_string(ocr_ready_img, lang=lang_arg, config=get_tessdata_config(psm=1))
             except Exception:
-                tess_raw = get_tesseract().image_to_string(ocr_ready_img, lang=lang_arg, config="--psm 3")
+                tess_raw = get_tesseract().image_to_string(ocr_ready_img, lang=lang_arg, config=get_tessdata_config(psm=3))
             tess_clean = tess_raw.strip()
 
             if tess_clean and (contains_regional_script(tess_clean) or len(tess_clean) > 40):
@@ -334,7 +348,7 @@ def run_ocr_on_image(
         try:
             installed_langs = []
             try:
-                installed_langs = get_tesseract().get_languages()
+                installed_langs = get_tesseract().get_languages(config=get_tessdata_config())
             except Exception:
                 pass
 
@@ -355,7 +369,7 @@ def run_ocr_on_image(
                 else:
                     lang_arg = "hin+tam+tel+mal+kan+ben+eng" if any(l in installed_langs for l in ["hin", "tam", "tel", "mal"]) else "eng"
 
-            tess_raw = get_tesseract().image_to_string(pil_img, lang=lang_arg, config="--psm 3")
+            tess_raw = get_tesseract().image_to_string(pil_img, lang=lang_arg, config=get_tessdata_config(psm=3))
             tess_clean = tess_raw.strip()
             if tess_clean:
                 for line in tess_clean.splitlines():
@@ -922,6 +936,7 @@ class NewspaperPDFParser:
                 return doc_id, pages_data
 
         # C. PDF handling with fault-tolerant isolated pypdf & pdfium engines
+        pdfium_doc = None
         try:
             pdf_reader = None
             try:
@@ -929,15 +944,17 @@ class NewspaperPDFParser:
             except Exception as pe:
                 logger.warning(f"pypdf could not open {file_path.name}: {pe}")
 
-            pdfium_doc = None
+            pdfium_len = 0
             try:
-                pdfium_doc = pdfium.PdfDocument(str(file_path))
+                with _pdfium_lock:
+                    pdfium_doc = pdfium.PdfDocument(str(file_path))
+                    pdfium_len = len(pdfium_doc)
             except Exception as pe:
                 logger.warning(f"pdfium could not open {file_path.name}: {pe}")
 
             total_pages = 0
             if pdfium_doc is not None:
-                total_pages = len(pdfium_doc) if max_pages is None else min(len(pdfium_doc), max_pages)
+                total_pages = pdfium_len if max_pages is None else min(pdfium_len, max_pages)
             elif pdf_reader is not None:
                 total_pages = len(pdf_reader.pages) if max_pages is None else min(len(pdf_reader.pages), max_pages)
 
@@ -959,35 +976,35 @@ class NewspaperPDFParser:
                     "kottayam", "thrissur", "kozhikode", "calicut", "kannur", "palakkad",
                     "malappuram", "kasaragod", "wayanad", "idukki", "pathanamthitta"
                 ]):
-                    detected_tess_lang = "mal"
+                    detected_tess_lang = "mal+eng"
                 elif any(k in source_lower for k in [
                     "dinamalar", "dinamani", "dinakaran", "dailythanthi", "daily thanthi", "thanthi",
                     "theekkathir", "maalaimalar", "maalai malar", "tamil", "chennai", "madurai",
                     "coimbatore", "trichy", "salem", "tirunelveli", "vellore", "erode", "thanjavur"
                 ]):
-                    detected_tess_lang = "tam"
+                    detected_tess_lang = "tam+eng"
                 elif any(k in source_lower for k in [
                     "eenadu", "sakshi", "andhrajyothy", "andhra jyothy", "andhraprabha", "andhra prabha",
                     "namasthetelangana", "namasthe telangana", "prajasakti", "vaartha", "telugu",
                     "andhra", "telangana", "hyderabad", "vijayawada", "visakhapatnam", "tirupati", "guntur"
                 ]):
-                    detected_tess_lang = "tel"
+                    detected_tess_lang = "tel+eng"
                 elif any(k in source_lower for k in [
                     "prajavani", "vijayavani", "vijaya vani", "vijaykarnataka", "vijay karnataka",
                     "kannadaprabha", "kannada prabha", "udayavani", "samyuktaksrnataka", "kannada",
                     "karnataka", "bangalore", "bengaluru", "mysuru", "hubli", "mangaluru", "belagavi"
                 ]):
-                    detected_tess_lang = "kan"
+                    detected_tess_lang = "kan+eng"
                 elif any(k in source_lower for k in [
                     "anandabazar", "bartaman", "sangbadpratidin", "sangbad pratidin", "eisamay", "ei samay",
                     "aajkaal", "uttarbangasambad", "uttarbanga sambad", "bengali", "bangla", "kolkata"
                 ]):
-                    detected_tess_lang = "ben"
+                    detected_tess_lang = "ben+eng"
                 elif any(k in source_lower for k in [
                     "gujaratsamachar", "gujarat samachar", "sandesh", "divyabhaskar", "divya bhaskar",
                     "sambhaav", "nobat", "gujarati", "gujarat", "ahmedabad", "surat", "vadodara", "rajkot"
                 ]):
-                    detected_tess_lang = "guj"
+                    detected_tess_lang = "guj+eng"
                 elif any(k in source_lower for k in [
                     "loksatta", "lokmat", "sakal", "pudhari", "saamana", "tarunbharat", "tarun bharat",
                     "maharashtratimes", "maharashtra times", "marathi", "mumbai", "pune", "nagpur", "nashik",
@@ -999,15 +1016,15 @@ class NewspaperPDFParser:
                     "patrika", "rajasthan patrika", "navbharat", "jansatta", "hindustan", "punjab kesari",
                     "navodaya", "hindi", "delhi", "lucknow", "jaipur", "bhopal", "patna", "varanasi"
                 ]):
-                    detected_tess_lang = "hin"
+                    detected_tess_lang = "hin+eng"
                 elif any(k in source_lower for k in [
                     "ajit", "jagbani", "punjabitribune", "punjabi tribune", "rozanaspokesman", "punjabi", "punjab"
                 ]):
-                    detected_tess_lang = "pan"
+                    detected_tess_lang = "pan+eng"
                 elif any(k in source_lower for k in [
                     "inqilab", "siasat", "munsif", "urduaction", "hindurashtriya", "urdu"
                 ]):
-                    detected_tess_lang = "urd"
+                    detected_tess_lang = "urd+eng"
                 elif any(k in source_lower for k in [
                     "financial express", "dt next", "the hindu", "hindu", "toi", "times of india",
                     "indian express", "deccan herald", "deccan chronicle", "business standard", "mint", "english"
@@ -1015,10 +1032,12 @@ class NewspaperPDFParser:
                     detected_tess_lang = "eng"
 
                 # Pre-scan first page with fast OSD if publication name didn't identify language
-                if not detected_tess_lang and pdfium_doc and len(pdfium_doc) > 0:
+                if not detected_tess_lang and pdfium_doc is not None and pdfium_len > 0:
                     try:
-                        p0 = pdfium_doc[0]
-                        test_img = p0.render(scale=1.5).to_pil()
+                        with _pdfium_lock:
+                            p0 = pdfium_doc[0]
+                            test_img = p0.render(scale=1.5).to_pil()
+                            p0.close()
                         osd_lang = detect_script_from_osd(test_img)
                         if osd_lang and osd_lang in REGIONAL_TESS_LANGS:
                             detected_tess_lang = osd_lang
@@ -1077,12 +1096,14 @@ class NewspaperPDFParser:
                             pil_img = None
 
                     if pil_img is None:
-                        if pdfium_doc and page_idx < len(pdfium_doc):
+                        if pdfium_doc is not None and page_idx < pdfium_len:
                             try:
-                                pdfium_page = pdfium_doc[page_idx]
                                 # scale=3.5 provides 250-300+ DPI character height essential for Indic ligatures & multi-column OCR
                                 render_scale = 3.5 if cur_tess_lang and "mar" in cur_tess_lang else 3.0
-                                pil_img = pdfium_page.render(scale=render_scale).to_pil()
+                                with _pdfium_lock:
+                                    pdfium_page = pdfium_doc[page_idx]
+                                    pil_img = pdfium_page.render(scale=render_scale).to_pil()
+                                    pdfium_page.close()
                                 pil_img.save(snapshot_file, "JPEG", quality=92)
                             except Exception as render_err:
                                 logger.warning(f"pdfium render failed on page {page_num}: {render_err}")
@@ -1249,6 +1270,13 @@ class NewspaperPDFParser:
                         ))
         except Exception as e:
             logger.error(f"Error processing PDF {file_path}: {e}")
+        finally:
+            if pdfium_doc is not None:
+                try:
+                    with _pdfium_lock:
+                        pdfium_doc.close()
+                except Exception:
+                    pass
 
         if not pages_data and progress_callback:
             try:
@@ -1421,6 +1449,14 @@ class NewspaperPDFParser:
             wc = len((a["title"] + " " + a["body"]).split())
             bw = a["bounding_box"][2] - a["bounding_box"][0]
             bh = a["bounding_box"][3] - a["bounding_box"][1]
+            title_text = a.get("title", "").strip()
+
+            # Discard junk blocks / pure digit / punctuation noise
+            alpha_count = sum(1 for c in title_text if c.isalpha())
+            has_regional = contains_regional_script(title_text) or contains_regional_script(a.get("body", ""))
+            if not has_regional and len(title_text) > 4 and (alpha_count / max(len(title_text), 1)) < 0.25:
+                continue
+
             if wc >= 8 and (bw >= 120 or bh >= 50):
                 clean_articles.append(a)
 
@@ -1651,6 +1687,8 @@ class NewspaperPDFParser:
         source_name: str = "Uploaded Newspaper PDF",
         max_pages: Optional[int] = None,
         progress_callback: Optional[Callable[[int, int, str, float, bool, Optional[str]], None]] = None,
+        use_dedicated_executor: bool = False,
+        status_callback: Optional[Callable[[str, int], None]] = None,
     ) -> Dict[str, Any]:
         """
         Full Digital Twin async pipeline:
@@ -1665,8 +1703,9 @@ class NewspaperPDFParser:
         7. Organize into categories and return structured Digital Twin output.
         """
         loop = asyncio.get_running_loop()
+        target_executor = _hardcopy_pdf_executor if use_dedicated_executor else _pdf_executor
         doc_id, pages_data = await loop.run_in_executor(
-            _pdf_executor,
+            target_executor,
             self.process_pdf_pages,
             file_path,
             max_pages,
@@ -1674,10 +1713,16 @@ class NewspaperPDFParser:
             progress_callback
         )
 
+        if status_callback:
+            try:
+                status_callback(f"Segmenting articles from {len(pages_data)} extracted page(s)...", 91)
+            except Exception:
+                pass
+
         raw_stories = self.segment_text_into_stories(pages_data)
 
         articles: List[Dict[str, Any]] = []
-        translation_tasks = []
+        translation_items: List[Tuple[Dict[str, Any], str, str]] = []
 
         scanned_count = sum(1 for p in pages_data if p.is_scanned)
         newspaper_title = source_name or file_path.stem.replace('_', ' ').replace('-', ' ').title()
@@ -1742,22 +1787,47 @@ class NewspaperPDFParser:
                 combined_sample = f"{headline_orig} {content_orig[:300]}"
                 lang_code, lang_name = detect_script_language(combined_sample, source_hint=newspaper_title)
                 article_dict["original_language"] = lang_name
-                translation_tasks.append(self._translate_story_dict(article_dict, lang_code, lang_name))
+                translation_items.append((article_dict, lang_code, lang_name))
 
-        if translation_tasks:
-            # Paced translation worker pool (4 concurrent) to avoid API 429 rate limit
-            sem = asyncio.Semaphore(4)
-            async def _throttled_tr(t):
+        if translation_items:
+            total_tr = len(translation_items)
+            if status_callback:
+                try:
+                    status_callback(f"Translating {total_tr} extracted regional stories to English (0/{total_tr})...", 92)
+                except Exception:
+                    pass
+
+            sem = asyncio.Semaphore(10 if use_dedicated_executor else 6)
+            completed_tr = 0
+
+            async def _throttled_tr(art: Dict[str, Any], lc: str, ln: str):
+                nonlocal completed_tr
                 async with sem:
-                    await asyncio.sleep(0.08)
-                    return await t
+                    await self._translate_story_dict(art, lc, ln)
+                    completed_tr += 1
+                    if status_callback and (completed_tr % 5 == 0 or completed_tr == total_tr):
+                        try:
+                            pct = min(92 + int((completed_tr / total_tr) * 6), 98)
+                            status_callback(f"Translating stories to English ({completed_tr}/{total_tr})...", pct)
+                        except Exception:
+                            pass
+
+            tr_timeout = max(240.0, min(600.0, total_tr * 2.5)) if use_dedicated_executor else 120.0
             try:
                 await asyncio.wait_for(
-                    asyncio.gather(*(_throttled_tr(t) for t in translation_tasks), return_exceptions=True),
-                    timeout=120.0
+                    asyncio.gather(*(_throttled_tr(a, lc, ln) for a, lc, ln in translation_items), return_exceptions=True),
+                    timeout=tr_timeout
                 )
+            except asyncio.TimeoutError:
+                logger.warning(f"Translation batch timed out after {tr_timeout:.0f}s ({completed_tr}/{total_tr} completed)")
             except Exception as te:
                 logger.warning(f"Translation batch completed with notice: {te}")
+
+        if status_callback:
+            try:
+                status_callback(f"Categorizing {len(articles)} stories and building Digital Twin output...", 99)
+            except Exception:
+                pass
 
         # Post-translation re-classification: Guarantee categorized news in English
         for a in articles:
@@ -1928,6 +1998,7 @@ class NewspaperPDFParser:
         max_pages_per_doc: Optional[int] = None,
         max_concurrency: int = 4,
         progress_callback: Optional[Callable[[int, int, str, float, bool, Optional[str]], None]] = None,
+        status_callback: Optional[Callable[[str, int], None]] = None,
     ) -> Dict[str, Any]:
         """
         Batch processing engine supporting 20+ concurrent PDFs:
@@ -1947,12 +2018,19 @@ class NewspaperPDFParser:
         async def _process_single(idx: int, path: Path, src_name: str):
             async with sem:
                 logger.info(f"Processing batch PDF ({idx + 1}/{total_files}): {path.name}")
+                if status_callback:
+                    try:
+                        status_callback(f"Rendering & running OCR on {path.name} ({idx + 1}/{total_files})...", 10)
+                    except Exception:
+                        pass
                 try:
                     result = await self.parse_and_process_pdf(
                         file_path=path,
                         source_name=src_name,
                         max_pages=max_pages_per_doc,
                         progress_callback=progress_callback,
+                        use_dedicated_executor=True,
+                        status_callback=status_callback,
                     )
                     return {"success": True, "data": result, "path": path}
                 except Exception as e:

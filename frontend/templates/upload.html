@@ -563,7 +563,7 @@
                     </div>
                     <div class="alert-custom-inputs">
                         <input type="email" id="txtRecipientEmail" class="alert-custom-input" placeholder="Recipient Email (optional, defaults to admin)">
-                        <input type="text" id="txtRecipientPhone" class="alert-custom-input" placeholder="WhatsApp Number/ChatId (optional)">
+                        <input type="text" id="txtRecipientPhone" class="alert-custom-input" value="9363619085" placeholder="WhatsApp Number/ChatId (optional)">
                     </div>
                 </div>
 
@@ -767,7 +767,7 @@
                 </div>
                 <div>
                     <label style="font-size:0.8rem;color:#94a3b8;display:block;margin-bottom:0.3rem;">Custom Recipient (Optional Email or Phone):</label>
-                    <input type="text" id="modalTxtRecipient" class="alert-custom-input" style="width:100%;box-sizing:border-box;" placeholder="e.g. user@gmail.com or 919876543210">
+                    <input type="text" id="modalTxtRecipient" class="alert-custom-input" style="width:100%;box-sizing:border-box;" value="9363619085" placeholder="e.g. 9363619085 or user@gmail.com">
                 </div>
                 <div id="modalAlertStatus" style="margin-top:1rem;font-size:0.85rem;display:none;"></div>
             </div>
@@ -1469,10 +1469,58 @@
                 }
 
                 const result = await res.json();
-                statusBox.innerHTML = '<span style="color:#10b981;">✅ Alert successfully dispatched across selected channels!</span>';
-                setTimeout(() => {
-                    document.getElementById('alertDispatchModal').classList.remove('open');
-                }, 1500);
+                const dResults = result.results || {};
+                const waSuccess = dResults.whatsapp;
+                const tgSuccess = dResults.telegram;
+                const emSuccess = dResults.email;
+                const details = dResults.details || {};
+
+                let feedbackHtml = '';
+                let hasFailures = false;
+
+                if (channels.includes('whatsapp')) {
+                    if (waSuccess) {
+                        feedbackHtml += `<div style="color:#10b981;margin-bottom:6px;font-weight:600;">✅ WhatsApp: ${details.whatsapp || 'Delivered successfully!'}</div>`;
+                    } else {
+                        hasFailures = true;
+                        const waErr = details.whatsapp || 'Delivery failed';
+                        const directUrl = dResults.wa_direct_url || dResults.wa_share_url;
+                        feedbackHtml += `<div style="color:#ef4444;margin-bottom:6px;font-weight:600;">❌ WhatsApp: ${waErr}</div>`;
+                        if (directUrl) {
+                            feedbackHtml += `<div style="margin:8px 0 10px 0;">
+                                <a href="${directUrl}" target="_blank" class="btn btn-xs" style="background:#25d366;color:#ffffff;text-decoration:none;display:inline-flex;align-items:center;gap:6px;padding:6px 14px;border-radius:6px;font-weight:600;font-size:0.85rem;box-shadow:0 2px 8px rgba(37,211,102,0.3);">
+                                    💬 Click to Send via WhatsApp Web / App Directly
+                                </a>
+                            </div>`;
+                        }
+                    }
+                }
+
+                if (channels.includes('telegram')) {
+                    if (tgSuccess) {
+                        feedbackHtml += `<div style="color:#10b981;margin-bottom:6px;font-weight:600;">✅ Telegram: ${details.telegram || 'Dispatched successfully!'}</div>`;
+                    } else {
+                        hasFailures = true;
+                        feedbackHtml += `<div style="color:#ef4444;margin-bottom:6px;font-weight:600;">❌ Telegram: ${details.telegram || 'Failed'}</div>`;
+                    }
+                }
+
+                if (channels.includes('email')) {
+                    if (emSuccess) {
+                        feedbackHtml += `<div style="color:#10b981;margin-bottom:6px;font-weight:600;">✅ Email: ${details.email || 'Dispatched successfully!'}</div>`;
+                    } else {
+                        hasFailures = true;
+                        feedbackHtml += `<div style="color:#ef4444;margin-bottom:6px;font-weight:600;">❌ Email: ${details.email || 'Failed'}</div>`;
+                    }
+                }
+
+                statusBox.innerHTML = feedbackHtml;
+
+                if (!hasFailures) {
+                    setTimeout(() => {
+                        document.getElementById('alertDispatchModal').classList.remove('open');
+                    }, 1800);
+                }
 
             } catch (err) {
                 statusBox.innerHTML = `<span style="color:#ef4444;">❌ Alert error: ${err.message}</span>`;

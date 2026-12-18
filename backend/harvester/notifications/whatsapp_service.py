@@ -45,6 +45,7 @@ class WhatsAppBotService:
         self._is_polling: bool = False
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": "Automated-ePaper-Harvester/2.1"})
+        self.last_error: str = ""
 
     @staticmethod
     def normalize_chat_id(chat_id: str) -> str:
@@ -153,14 +154,41 @@ class WhatsAppBotService:
             try:
                 data = resp.json()
                 if isinstance(data, dict):
-                    data["ok"] = resp.status_code == 200
+                    desc = ""
+                    has_quota_err = False
+                    corr_status = data.get("correspondentsStatus", {})
+                    inv_status = data.get("invokeStatus", {})
+
+                    if isinstance(corr_status, dict) and corr_status.get("status") == "CORRESPONDENTS_QUOTE_EXCEEDED":
+                        has_quota_err = True
+                        desc = corr_status.get("description") or "Green API monthly quota of correspondents exceeded."
+                    elif isinstance(inv_status, dict) and inv_status.get("status") in ("QUOTE_EXCEEDED", "CORRESPONDENTS_QUOTE_EXCEEDED"):
+                        has_quota_err = True
+                        desc = inv_status.get("description") or "Green API monthly quota exceeded."
+                    elif data.get("message"):
+                        desc = str(data["message"])
+                    elif data.get("error"):
+                        desc = str(data["error"])
+
+                    is_ok = (resp.status_code == 200) and not has_quota_err and not data.get("error")
+                    data["ok"] = is_ok
+                    if not is_ok:
+                        self.last_error = desc or f"HTTP {resp.status_code}"
+                        logger.warning(f"Green API {endpoint} returned error: {self.last_error}")
+                    else:
+                        self.last_error = ""
                 elif isinstance(data, list):
                     data = {"ok": resp.status_code == 200, "result": data}
+                    self.last_error = ""
                 return data
             except Exception:
-                return {"ok": resp.status_code == 200, "raw": resp.text}
+                is_ok = resp.status_code == 200
+                if not is_ok:
+                    self.last_error = resp.text[:200]
+                return {"ok": is_ok, "raw": resp.text}
 
         except Exception as e:
+            self.last_error = str(e)
             logger.warning(f"WhatsApp API call to '{endpoint}' failed: {e}")
             return {"ok": False, "error": str(e)}
 
@@ -237,7 +265,7 @@ class WhatsAppBotService:
                 "fileName": filename,
                 "caption": caption or ""
             }
-            res = self._call_api_sync("sendFileByUpload", payload=payload, files=files, method="POST", use_media=True)
+            res = self._call_api_sync("sendFileByUpload", payload=payload, files=files, method="POST", use_media=False)
             return bool(res.get("ok") or res.get("idMessage"))
         except Exception as e:
             logger.error(f"Failed to send document to WhatsApp chat {cid}: {e}")

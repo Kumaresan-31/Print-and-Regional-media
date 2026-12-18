@@ -560,27 +560,22 @@ class NewsFeedService:
 
         pdf_search_index._load_all_indexes()
 
-        ACTIVE_COOKIE_SOURCES = {
-            "the_hindu",
-            "financial_express",
-            "lokmat_samachar",
-            "lokmat",
-            "loksatta",
-            "dt_next",
+        # Dynamic active cookie sources + all indexed broadsheet publications
+        active_cookies = set(session_manager.get_active_session_sources())
+        indexed_in_mem = {
+            pdf_search_index.normalize_source_id(idx_doc.get("source_id", ""))
+            for idx_doc in pdf_search_index._memory_index.values()
         }
-        for sid, sess in getattr(session_manager, "_sessions", {}).items():
-            if sess.get("has_session"):
-                norm = pdf_search_index.normalize_source_id(sid)
-                if norm in ACTIVE_COOKIE_SOURCES:
-                    ACTIVE_COOKIE_SOURCES.add(norm)
+        ACTIVE_COOKIE_SOURCES = active_cookies.union(indexed_in_mem).union({
+            "the_hindu", "financial_express", "lokmat_samachar", "lokmat", "loksatta", "dt_next"
+        })
 
         cat_key = category.lower() if category else "all"
         target_sources = []
         if source_id and source_id != "all":
             norm_src = pdf_search_index.normalize_source_id(source_id)
-            # Strictly restrict ePaper digital news to only active cookie publications
             if norm_src not in ACTIVE_COOKIE_SOURCES and source_id not in ACTIVE_COOKIE_SOURCES:
-                logger.info(f"Source '{source_id}' does not have active cookie session configured. ePaper Digital News unavailable.")
+                logger.info(f"Source '{source_id}' does not have active cookie session or indexed broadsheet configured.")
                 return []
             target_sources = [norm_src]
         else:
@@ -924,7 +919,14 @@ class NewsFeedService:
         from harvester.news.pdf_search_index import pdf_search_index
         from harvester.auth.session_manager import session_manager
         norm_src = pdf_search_index.normalize_source_id(source_id) if source_id else None
-        HARVESTED_ONLY_SOURCES = {"the_hindu", "lokmat", "loksatta", "dt_next", "financial_express"}
+        active_cookies = set(session_manager.get_active_session_sources())
+        indexed_in_mem = {
+            pdf_search_index.normalize_source_id(idx_doc.get("source_id", ""))
+            for idx_doc in pdf_search_index._memory_index.values()
+        }
+        HARVESTED_ONLY_SOURCES = active_cookies.union(indexed_in_mem).union({
+            "the_hindu", "lokmat", "loksatta", "dt_next", "financial_express"
+        })
         if norm_src and session_manager.get_session_info(norm_src, norm_src).has_session:
             HARVESTED_ONLY_SOURCES.add(norm_src)
 

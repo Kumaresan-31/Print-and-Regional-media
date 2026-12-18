@@ -116,37 +116,47 @@ function renderRealMessages(messages) {
     }
 
     listContainer.innerHTML = messages.map(msg => {
-        const hasAttachments = msg.attachments && msg.attachments.length > 0;
+        const hasAttachments = (msg.attachments && msg.attachments.length > 0) || msg.has_clipping_attachment;
+        const isMatched = Boolean(msg.is_rule_matched || msg.is_rule_match);
+
         const attachmentBadges = (msg.attachments || []).map(att => {
-            const isPdf = att.filename.toLowerCase().endsWith('.pdf');
+            const isPdf = att.filename && att.filename.toLowerCase().endsWith('.pdf');
             const icon = isPdf ? '📕' : '🖼️';
-            const sizeKb = Math.round(att.size / 1024);
-            return `<span style="display:inline-flex;align-items:center;gap:0.35rem;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.14);padding:0.25rem 0.65rem;border-radius:6px;font-size:0.75rem;color:var(--text-primary);" title="${escapeHtml(att.filename)} (${sizeKb} KB)">
+            const sizeKb = att.size_bytes ? Math.round(att.size_bytes / 1024) : (att.size ? Math.round(att.size / 1024) : 0);
+            const sizeStr = sizeKb > 0 ? ` (${sizeKb} KB)` : '';
+            return `<span style="display:inline-flex;align-items:center;gap:0.35rem;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.14);padding:0.25rem 0.65rem;border-radius:6px;font-size:0.75rem;color:var(--text-primary);" title="${escapeHtml(att.filename)}${sizeStr}">
                 <span>${icon}</span>
                 <span style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;">${escapeHtml(att.filename)}</span>
-                <span style="color:var(--text-muted);font-size:0.7rem;">(${sizeKb} KB)</span>
+                ${sizeStr ? `<span style="color:var(--text-muted);font-size:0.7rem;">${sizeStr}</span>` : ''}
             </span>`;
         }).join(' ');
 
-        const ruleBadge = msg.is_rule_match
+        const ruleBadge = isMatched
             ? `<span class="rule-badge-matched">⚡ RULE MATCHED (AUTO-ELIGIBLE)</span>`
             : `<span class="rule-badge-standard">✉️ STANDARD EMAIL</span>`;
 
         let actionHtml = '';
         if (msg.is_ingested) {
-            actionHtml = `<span style="color:#10b981;font-weight:700;font-size:0.85rem;display:inline-flex;align-items:center;gap:0.4rem;background:rgba(16,185,129,0.12);padding:0.4rem 0.85rem;border-radius:6px;border:1px solid rgba(16,185,129,0.35);">
-                ✅ Ingested (${msg.ingested_articles_count || 0} Stories)
-            </span>`;
-        } else if (hasAttachments) {
+            actionHtml = `<div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+                <span style="color:#10b981;font-weight:700;font-size:0.85rem;display:inline-flex;align-items:center;gap:0.4rem;background:rgba(16,185,129,0.12);padding:0.4rem 0.85rem;border-radius:6px;border:1px solid rgba(16,185,129,0.35);">
+                    ✅ Ingested (${msg.ingested_articles_count || 0} Stories)
+                </span>
+                <button class="btn btn-xs btn-outline" style="border-color:#38bdf8;color:#38bdf8;font-weight:700;padding:0.35rem 0.65rem;" onclick="openShareEmailModalByMsgId('${msg.id}')">
+                    📧 Alert
+                </button>
+            </div>`;
+        } else if (hasAttachments || isMatched) {
             actionHtml = `<button class="btn btn-sm btn-primary glow-button" style="background:#a855f7;border-color:#a855f7;font-weight:700;font-size:0.82rem;padding:0.4rem 0.95rem;" onclick="ingestRealEmailById('${msg.id}')">
                 ⚡ Ingest & Extract Stories
             </button>`;
         } else {
-            actionHtml = `<span style="color:var(--text-muted);font-size:0.8rem;background:rgba(255,255,255,0.03);padding:0.3rem 0.6rem;border-radius:4px;">No attachments</span>`;
+            actionHtml = `<button class="btn btn-xs btn-outline" style="border-color:rgba(255,255,255,0.2);color:var(--text-muted);" onclick="ingestRealEmailById('${msg.id}')">
+                📥 Ingest Body Text
+            </button>`;
         }
 
         return `
-            <div class="inbox-item-card ${msg.is_rule_match ? 'rule-matched' : ''}">
+            <div class="inbox-item-card ${isMatched ? 'rule-matched' : ''}">
                 <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:1rem;margin-bottom:0.5rem;flex-wrap:wrap;">
                     <div style="display:flex;align-items:center;gap:0.65rem;flex-wrap:wrap;">
                         <span style="font-weight:700;color:var(--text-primary);font-size:0.95rem;">${escapeHtml(msg.sender)}</span>
@@ -306,7 +316,10 @@ function renderClippingsFeed(clippings) {
                         </div>
                         <h3 style="margin:0;font-size:1.15rem;color:#38bdf8;">${escapeHtml(clip.subject || '')}</h3>
                     </div>
-                    <div style="display:flex;align-items:center;gap:0.5rem;">
+                    <div style="display:flex;align-items:center;gap:0.6rem;flex-wrap:wrap;">
+                        <button class="btn btn-sm btn-primary glow-button" style="background:#38bdf8;border-color:#38bdf8;color:#0f172a;font-weight:700;font-size:0.8rem;padding:0.35rem 0.85rem;" onclick="openShareEmailModal('${clip.id}')">
+                            📧 Send Alert
+                        </button>
                         <span class="badge badge-purple" style="font-size:0.78rem;">${clip.articles ? clip.articles.length : 0} Stories</span>
                         <span class="badge badge-cyan" style="font-size:0.78rem;">${escapeHtml(clip.attachment_filename || 'Attachment')}</span>
                     </div>
@@ -407,6 +420,15 @@ function initInboxControls() {
             if (modal) modal.classList.remove('open');
         });
     }
+
+    const closeShareBtn = document.getElementById('btnCloseShareEmailModal');
+    if (closeShareBtn) closeShareBtn.addEventListener('click', closeShareEmailModal);
+
+    const cancelShareBtn = document.getElementById('btnCancelShareEmail');
+    if (cancelShareBtn) cancelShareBtn.addEventListener('click', closeShareEmailModal);
+
+    const confirmSendBtn = document.getElementById('btnConfirmSendEmail');
+    if (confirmSendBtn) confirmSendBtn.addEventListener('click', handleConfirmSendEmail);
 }
 
 async function handleCheckInboxNow() {
@@ -607,4 +629,123 @@ function openAuditModalForClippingArticle(clippingId, articleId) {
     }
 
     modal.classList.add('open');
+}
+
+// --------------------------------------------------------------------------
+// Email Alert Dispatch Modal Handlers
+// --------------------------------------------------------------------------
+function openShareEmailModal(clippingId) {
+    const clipping = (inboxState.clippings || []).find(c => c.id === clippingId || (c.id && c.id.includes(clippingId)));
+    if (!clipping) {
+        alert("Clipping record not found.");
+        return;
+    }
+    const modal = document.getElementById('shareEmailModal');
+    if (!modal) return;
+
+    const idInput = document.getElementById('shareClippingId');
+    const titlePreview = document.getElementById('shareClippingTitlePreview');
+    const metaPreview = document.getElementById('shareClippingMetaPreview');
+    const statusEl = document.getElementById('shareEmailStatus');
+
+    if (idInput) idInput.value = clipping.id;
+    if (titlePreview) titlePreview.textContent = clipping.subject || 'Newspaper Clipping Dossier';
+    if (metaPreview) {
+        metaPreview.textContent = `Inbound Source: ${clipping.sender || 'Bureau'} • Stories Extracted: ${clipping.articles?.length || 0} • File: ${clipping.attachment_filename || 'Attachment'}`;
+    }
+
+    if (statusEl) {
+        statusEl.style.display = 'none';
+        statusEl.innerHTML = '';
+    }
+
+    modal.classList.add('open');
+}
+
+function openShareEmailModalByMsgId(messageId) {
+    const clipping = (inboxState.clippings || []).find(c =>
+        (c.id && String(c.id).includes(String(messageId))) ||
+        (c.email_metadata && String(c.email_metadata.message_id) === String(messageId))
+    );
+    if (clipping) {
+        openShareEmailModal(clipping.id);
+    } else if (inboxState.clippings && inboxState.clippings.length > 0) {
+        openShareEmailModal(inboxState.clippings[0].id);
+    } else {
+        alert("Please ingest the email clipping first before sending an alert.");
+    }
+}
+
+function closeShareEmailModal() {
+    const modal = document.getElementById('shareEmailModal');
+    if (modal) modal.classList.remove('open');
+}
+
+async function handleConfirmSendEmail() {
+    const clippingId = document.getElementById('shareClippingId')?.value;
+    const recipients = document.getElementById('shareRecipientEmails')?.value.trim();
+    const customNote = document.getElementById('shareCustomNote')?.value.trim();
+    const attachOriginal = document.getElementById('shareAttachOriginal')?.checked ?? true;
+    const btn = document.getElementById('btnConfirmSendEmail');
+    const statusEl = document.getElementById('shareEmailStatus');
+
+    if (!clippingId) {
+        alert("No clipping selected.");
+        return;
+    }
+
+    if (!recipients) {
+        alert("Please enter at least one recipient email address.");
+        return;
+    }
+
+    if (btn) btn.disabled = true;
+    if (statusEl) {
+        statusEl.style.display = 'block';
+        statusEl.style.background = 'rgba(56,189,248,0.15)';
+        statusEl.style.border = '1px solid #38bdf8';
+        statusEl.style.color = '#38bdf8';
+        statusEl.innerHTML = 'Connecting to Gmail SMTP SSL and dispatching alert dossier...';
+    }
+
+    try {
+        const res = await fetch('/api/inbox/share/email', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                clipping_id: clippingId,
+                recipients: recipients,
+                custom_note: customNote,
+                attach_original: attachOriginal
+            })
+        });
+
+        const data = await res.json();
+        if (!res.ok) {
+            throw new Error(data.detail || 'Email dispatch failed');
+        }
+
+        if (statusEl) {
+            statusEl.style.background = 'rgba(16,185,129,0.15)';
+            statusEl.style.border = '1px solid #10b981';
+            statusEl.style.color = '#10b981';
+            statusEl.innerHTML = `✅ Alert successfully delivered to <strong>${escapeHtml(data.recipients?.join(', '))}</strong>!`;
+        }
+
+        setTimeout(() => {
+            closeShareEmailModal();
+            alert(`📧 Alert Dispatched Successfully!\n\nDelivered To: ${data.recipients?.join(', ')}\nStories Included: ${data.articles_count}\nOriginal Document Attached: ${data.attached_file ? 'Yes (' + data.attached_file + ')' : 'No'}`);
+        }, 900);
+
+    } catch (e) {
+        console.error('Error dispatching clipping alert email:', e);
+        if (statusEl) {
+            statusEl.style.background = 'rgba(239,68,68,0.15)';
+            statusEl.style.border = '1px solid #ef4444';
+            statusEl.style.color = '#ef4444';
+            statusEl.innerHTML = `❌ Error: ${escapeHtml(e.message)}`;
+        }
+    } finally {
+        if (btn) btn.disabled = false;
+    }
 }

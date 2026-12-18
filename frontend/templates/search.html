@@ -606,24 +606,35 @@
                 </div>
 
                 <!-- Sources Filter Row -->
-                <div class="sources-filter-row">
+                <div class="sources-filter-row" id="sourcesFilterRow">
                     <span style="font-size:0.82rem;color:#64748b;font-weight:700;text-transform:uppercase;">Publications:</span>
+                    <label id="chk-all" class="src-chip selected" style="border-color:#10b981;color:#10b981;background:rgba(16,185,129,0.15);">
+                        <input type="checkbox" id="chkAllSourcesToggle" value="all" checked style="accent-color:#10b981;" onchange="toggleAllSourcesOption(this)">
+                        🌐 All Newspapers
+                    </label>
                     <label id="chk-the_hindu" class="src-chip selected">
-                        <input type="checkbox" value="the_hindu" checked style="accent-color:#38bdf8;" onchange="updateChipState(this)"> The Hindu
+                        <input type="checkbox" value="the_hindu" checked style="accent-color:#38bdf8;" onchange="updateChipState(this)"> The Hindu <span style="font-size:0.7rem;color:#10b981;">🍪</span>
                     </label>
                     <label id="chk-dt_next" class="src-chip selected">
-                        <input type="checkbox" value="dt_next" checked style="accent-color:#38bdf8;" onchange="updateChipState(this)"> DT Next
+                        <input type="checkbox" value="dt_next" checked style="accent-color:#38bdf8;" onchange="updateChipState(this)"> DT Next <span style="font-size:0.7rem;color:#10b981;">🍪</span>
                     </label>
                     <label id="chk-lokmat" class="src-chip selected">
-                        <input type="checkbox" value="lokmat" checked style="accent-color:#38bdf8;" onchange="updateChipState(this)"> Lokmat
+                        <input type="checkbox" value="lokmat" checked style="accent-color:#38bdf8;" onchange="updateChipState(this)"> Lokmat <span style="font-size:0.7rem;color:#10b981;">🍪</span>
                     </label>
                     <label id="chk-loksatta" class="src-chip selected">
-                        <input type="checkbox" value="loksatta" checked style="accent-color:#38bdf8;" onchange="updateChipState(this)"> Loksatta
+                        <input type="checkbox" value="loksatta" checked style="accent-color:#38bdf8;" onchange="updateChipState(this)"> Loksatta <span style="font-size:0.7rem;color:#10b981;">🍪</span>
                     </label>
                     <label id="chk-financial_express" class="src-chip selected">
-                        <input type="checkbox" value="financial_express" checked style="accent-color:#38bdf8;" onchange="updateChipState(this)"> Financial Express
+                        <input type="checkbox" value="financial_express" checked style="accent-color:#38bdf8;" onchange="updateChipState(this)"> Financial Express <span style="font-size:0.7rem;color:#10b981;">🍪</span>
+                    </label>
+                    <label id="chk-indian_express" class="src-chip selected">
+                        <input type="checkbox" value="indian_express" checked style="accent-color:#38bdf8;" onchange="updateChipState(this)"> Indian Express
+                    </label>
+                    <label id="chk-toi" class="src-chip selected">
+                        <input type="checkbox" value="toi" checked style="accent-color:#38bdf8;" onchange="updateChipState(this)"> Times of India
                     </label>
                     <button type="button" onclick="selectAllSources(true)" style="background:none;border:none;color:#38bdf8;font-size:0.78rem;cursor:pointer;font-weight:700;margin-left:0.5rem;">Select All</button>
+                    <button type="button" onclick="selectAllSources(false)" style="background:none;border:none;color:#94a3b8;font-size:0.78rem;cursor:pointer;font-weight:600;margin-left:0.25rem;">Clear</button>
                 </div>
             </div>
 
@@ -761,7 +772,25 @@
             const data = await resp.json();
             const statEl = document.getElementById('statTotalIndexed');
             if (statEl) {
-                statEl.textContent = `${data.total_documents || 0} issues (${data.indexed_sources ? data.indexed_sources.length : 0} publications)`;
+                const countSources = data.indexed_sources ? data.indexed_sources.length : 0;
+                statEl.textContent = `${data.total_documents || 0} issues (${countSources} publications)`;
+            }
+
+            // Dynamically add any newly discovered sources not yet in filter row
+            if (data.indexed_sources && Array.isArray(data.indexed_sources)) {
+                const row = document.getElementById('sourcesFilterRow');
+                if (row) {
+                    data.indexed_sources.forEach(src => {
+                        const sid = src.source_id;
+                        if (!document.getElementById(`chk-${sid}`)) {
+                            const lbl = document.createElement('label');
+                            lbl.id = `chk-${sid}`;
+                            lbl.className = 'src-chip selected';
+                            lbl.innerHTML = `<input type="checkbox" value="${sid}" checked style="accent-color:#38bdf8;" onchange="updateChipState(this)"> ${src.source_name || sid}`;
+                            row.insertBefore(lbl, row.querySelector('button'));
+                        }
+                    });
+                }
             }
         } catch (e) {
             const statEl = document.getElementById('statTotalIndexed');
@@ -776,6 +805,16 @@
         runPdfSearch();
     }
 
+    function toggleAllSourcesOption(allCb) {
+        const isChecked = allCb.checked;
+        updateChipState(allCb);
+        const otherCheckboxes = document.querySelectorAll('.sources-filter-row input[type=checkbox]:not(#chkAllSourcesToggle)');
+        otherCheckboxes.forEach(cb => {
+            cb.checked = isChecked;
+            updateChipState(cb);
+        });
+    }
+
     function updateChipState(cb) {
         const label = cb.closest('label');
         if (!label) return;
@@ -783,6 +822,19 @@
             label.classList.add('selected');
         } else {
             label.classList.remove('selected');
+        }
+        if (cb.id !== 'chkAllSourcesToggle') {
+            const allToggle = document.getElementById('chkAllSourcesToggle');
+            const otherCheckboxes = Array.from(document.querySelectorAll('.sources-filter-row input[type=checkbox]:not(#chkAllSourcesToggle)'));
+            const allChecked = otherCheckboxes.length > 0 && otherCheckboxes.every(c => c.checked);
+            if (allToggle) {
+                allToggle.checked = allChecked;
+                const allLabel = allToggle.closest('label');
+                if (allLabel) {
+                    if (allChecked) allLabel.classList.add('selected');
+                    else allLabel.classList.remove('selected');
+                }
+            }
         }
     }
 
@@ -795,9 +847,23 @@
     }
 
     function getSelectedSources() {
-        const checkboxes = document.querySelectorAll('.sources-filter-row input[type=checkbox]');
+        const allToggle = document.getElementById('chkAllSourcesToggle');
+        if (allToggle && allToggle.checked) {
+            return []; // Empty array triggers search across all sources in backend
+        }
+        const checkboxes = document.querySelectorAll('.sources-filter-row input[type=checkbox]:not(#chkAllSourcesToggle)');
         const sel = [];
-        checkboxes.forEach(cb => { if (cb.checked) sel.push(cb.value); });
+        let allChecked = true;
+        let anyChecked = false;
+        checkboxes.forEach(cb => {
+            if (cb.checked) {
+                sel.push(cb.value);
+                anyChecked = true;
+            } else {
+                allChecked = false;
+            }
+        });
+        if (allChecked || !anyChecked) return [];
         return sel;
     }
 
@@ -1140,6 +1206,7 @@
                 headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({
                     export_pdf_path: filename,
+                    chat_id: '919363619085@c.us',
                     caption: `📰 ${result.source_name} (Page ${result.page_num}) — ${result.date}\n📌 Search: "${_currentQuery}"\n📄 Publication-Grade Broadsheet PDF Report attached`
                 })
             });

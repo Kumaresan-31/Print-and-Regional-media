@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import uuid
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Callable
@@ -135,6 +136,18 @@ class HardcopyManager:
         job["progress_percentage"] = pct
         job["checklist"] = checklist
         job["current_step"] = f"Processed {completed}/{total_expected} broadsheet pages... (Page {page_entry.get('page_num')}: {page_entry.get('status')})"
+
+    def update_job_status(self, job_id: str, current_step: str, progress_pct: Optional[int] = None):
+        """Updates job step text and optional progress percentage monotonically."""
+        job = self._jobs.get(job_id)
+        if not job or job.get("status") != "processing":
+            return
+        if current_step:
+            job["current_step"] = current_step
+        if progress_pct is not None:
+            new_pct = max(int(job.get("progress_pct", 0)), min(int(progress_pct), 99))
+            job["progress_pct"] = new_pct
+            job["progress_percentage"] = new_pct
 
     def complete_job(self, job_id: str, results: Dict[str, Any]):
         """Marks a job as complete and persists the structured output."""
@@ -310,6 +323,8 @@ class HardcopyManager:
         channels: List[str],
         custom_recipient: Optional[str] = None,
         job_summary: Optional[Dict[str, Any]] = None,
+        recipient_email: Optional[str] = None,
+        recipient_phone: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Dispatches alerts for processed hardcopy newspaper articles to WhatsApp, Telegram, and Email.
@@ -382,66 +397,96 @@ class HardcopyManager:
             )
 
         # A. WhatsApp Dispatch (Sends PDF Document Directly)
+        phone_rec = recipient_phone or (
+            custom_recipient if (custom_recipient and "@" not in custom_recipient and any(c.isdigit() for c in custom_recipient)) else None
+        )
         if "whatsapp" in channels:
             try:
                 wa_success = False
-                has_custom = bool(custom_recipient and "@" not in custom_recipient and any(c.isdigit() for c in custom_recipient))
+                has_custom = bool(phone_rec and "@" not in phone_rec and any(c.isdigit() for c in phone_rec))
                 
                 # 1. Primary: Send PDF document if generated
                 if pdf_path and pdf_path.exists():
                     if has_custom:
                         wa_success = await whatsapp_service.send_document(
-                            chat_id=custom_recipient.strip(),
+                            chat_id=phone_rec.strip(),
                             file_path=pdf_path,
                             caption=clean_caption
                         )
+                        err_msg = whatsapp_service.last_error or f"Failed to deliver PDF to {phone_rec.strip()}"
                         results["details"]["whatsapp"] = (
-                            f"Delivered PDF report to WhatsApp ({custom_recipient.strip()})"
-                            if wa_success else f"Failed to deliver PDF to {custom_recipient.strip()}"
+                            f"Delivered PDF report to WhatsApp ({phone_rec.strip()})"
+                            if wa_success else err_msg
                         )
                     else:
                         sent_cnt = await whatsapp_service.broadcast_document(
                             file_path=pdf_path,
                             caption=clean_caption
                         )
-                        wa_success = sent_cnt > 0 or len(whatsapp_service.get_registered_chat_ids()) > 0
+                        wa_success = sent_cnt > 0
+                        err_msg = whatsapp_service.last_error or "No registered WhatsApp chats or document send failed"
                         results["details"]["whatsapp"] = (
                             f"Broadcasted PDF report to {sent_cnt} WhatsApp chat(s)"
-                            if wa_success else "No registered WhatsApp chats or document send failed"
+                            if wa_success else err_msg
                         )
 
-                # 2. Fallback: Only send text message if PDF could not be generated or document delivery failed
-                if not wa_success and (not pdf_path or not pdf_path.exists()):
+                # 2. Fallback: Send text message if PDF sending was not successful or no PDF generated
+                if not wa_success:
                     if has_custom:
-                        wa_success = await whatsapp_service.send_message(custom_recipient.strip(), alert_text)
-                        results["details"]["whatsapp"] = f"Sent text alert to WhatsApp ({custom_recipient.strip()})" if wa_success else "Failed to send WhatsApp message"
+                        wa_success = await whatsapp_service.send_message(phone_rec.strip(), alert_text)
+                        err_msg = whatsapp_service.last_error or f"Failed to send WhatsApp message to {phone_rec.strip()}"
+                        results["details"]["whatsapp"] = (
+                            f"Sent text alert to WhatsApp ({phone_rec.strip()})"
+                            if wa_success else err_msg
+                        )
                     else:
                         count = await whatsapp_service.broadcast_message(alert_text)
-                        wa_success = count > 0 or len(whatsapp_service.get_registered_chat_ids()) > 0
-                        results["details"]["whatsapp"] = f"Broadcasted text alert to {count} WhatsApp chat(s)" if wa_success else "No registered WhatsApp chats"
+                        wa_success = count > 0
+                        err_msg = whatsapp_service.last_error or "No registered WhatsApp chats"
+                        results["details"]["whatsapp"] = (
+                            f"Broadcasted text alert to {count} WhatsApp chat(s)"
+                            if wa_success else err_msg
+                        )
 
                 results["whatsapp"] = wa_success
             except Exception as e:
                 logger.error(f"WhatsApp alert dispatch error: {e}")
                 results["details"]["whatsapp"] = str(e)
 
+        # Construct direct WhatsApp link (works without Green API restrictions via WhatsApp Web / App)
+        target_phone = ""
+        if phone_rec and "@" not in phone_rec and any(c.isdigit() for c in phone_rec):
+            clean_digits = re.sub(r"[^\d]", "", phone_rec.strip())
+            if len(clean_digits) == 10:
+                clean_digits = "91" + clean_digits
+            target_phone = clean_digits
+
+        wa_share_payload = clean_caption + "\n\n" + alert_text
+        if len(wa_share_payload) > 1500:
+            wa_share_payload = wa_share_payload[:1490] + "..."
+        encoded_wa_msg = urllib.parse.quote(wa_share_payload)
+        
+        if target_phone:
+            results["wa_direct_url"] = f"https://wa.me/{target_phone}?text={encoded_wa_msg}"
+        results["wa_share_url"] = f"https://api.whatsapp.com/send?text={encoded_wa_msg}"
+
         # B. Telegram Dispatch (Sends PDF Document Directly)
         if "telegram" in channels:
             try:
                 tg_success = False
-                has_custom = bool(custom_recipient and "@" not in custom_recipient and any(c.isdigit() for c in custom_recipient))
+                has_custom = bool(phone_rec and "@" not in phone_rec and any(c.isdigit() for c in phone_rec))
 
                 # 1. Primary: Send PDF document if generated
                 if pdf_path and pdf_path.exists():
                     if has_custom:
                         tg_success = await telegram_service.send_document(
-                            chat_id=custom_recipient.strip(),
+                            chat_id=phone_rec.strip(),
                             file_path=pdf_path,
                             caption=clean_caption
                         )
                         results["details"]["telegram"] = (
-                            f"Delivered PDF report to Telegram ({custom_recipient.strip()})"
-                            if tg_success else f"Failed to deliver PDF to Telegram {custom_recipient.strip()}"
+                            f"Delivered PDF report to Telegram ({phone_rec.strip()})"
+                            if tg_success else f"Failed to deliver PDF to Telegram {phone_rec.strip()}"
                         )
                     else:
                         sent_cnt = await telegram_service.broadcast_document(
@@ -467,8 +512,8 @@ class HardcopyManager:
                         in_b = not in_b
 
                     if has_custom:
-                        tg_success = await telegram_service.send_message(chat_id=custom_recipient.strip(), text=tg_formatted, parse_mode="HTML")
-                        results["details"]["telegram"] = f"Sent text alert to Telegram ({custom_recipient.strip()})" if tg_success else "Failed to send message"
+                        tg_success = await telegram_service.send_message(chat_id=phone_rec.strip(), text=tg_formatted, parse_mode="HTML")
+                        results["details"]["telegram"] = f"Sent text alert to Telegram ({phone_rec.strip()})" if tg_success else "Failed to send message"
                     else:
                         tg_count = await telegram_service.broadcast_message(tg_formatted, parse_mode="HTML")
                         tg_success = tg_count > 0
@@ -482,7 +527,10 @@ class HardcopyManager:
         # C. Email Digest via Gmail SMTP
         if "email" in channels:
             try:
-                target_email = custom_recipient if (custom_recipient and "@" in custom_recipient) else getattr(settings, "email_default_recipient", getattr(settings, "smtp_user", "bureau@chennai.com"))
+                email_rec = recipient_email if (recipient_email and "@" in recipient_email) else (
+                    custom_recipient if (custom_recipient and "@" in custom_recipient) else None
+                )
+                target_email = email_rec or getattr(settings, "email_default_recipient", getattr(settings, "smtp_user", "bureau@chennai.com"))
                 # Format HTML Digest
                 html_items = []
                 for a in top_articles:

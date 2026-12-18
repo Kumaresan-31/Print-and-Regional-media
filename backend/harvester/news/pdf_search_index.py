@@ -9,9 +9,10 @@ import asyncio
 import json
 import logging
 import re
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Set, Tuple
 
 from harvester.config import settings, PDF_INDEX_DIR
 from harvester.news.pdf_parser import pdf_news_parser
@@ -19,8 +20,12 @@ from harvester.registry import get_source
 
 logger = logging.getLogger("harvester.pdf_search_index")
 
-# Sources eligible for PDF-native keyword search
-INDEXED_SOURCES = {"dt_next", "lokmat", "loksatta", "financial_express", "the_hindu"}
+# Core sources automatically augmented with any harvested or configured sources
+INDEXED_SOURCES: Set[str] = {
+    "dt_next", "lokmat", "loksatta", "financial_express", "the_hindu",
+    "indian_express", "toi", "hindustan_times", "dainik_bhaskar", "amar_ujala",
+    "eenadu", "sakshi", "lokmat_samachar", "ei_samay", "punjab_kesari", "sambad"
+}
 
 SOURCE_ALIASES: Dict[str, str] = {
     "the_financial_express": "financial_express",
@@ -40,20 +45,25 @@ SOURCE_ALIASES: Dict[str, str] = {
     "dt_next": "dt_next",
     "loksatta": "loksatta",
     "lokmat": "lokmat",
-    "lokmat_samachar": "lokmat",
+    "lokmat_samachar": "lokmat_samachar",
+    "toi": "toi",
+    "times_of_india": "toi",
 }
 
 
 class PDFSearchIndex:
     """
-    Persistent OCR search index for harvested newspaper PDFs.
+    High-performance persistent OCR search index for harvested newspaper PDFs.
+    Uses incremental mtime cache, pre-tokenized word indexing, and in-memory TTL caching.
     Keyword search runs against English-translated OCR text only.
-    Results include page number and snapshot image URL.
+    Results include page number, high-res snapshot URL, and focused clipping URL.
     """
 
     def __init__(self):
         self._memory_index: Dict[str, Dict[str, Any]] = {}
-        self._load_all_indexes()
+        self._index_mtimes: Dict[str, float] = {}
+        self._search_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+        self._load_all_indexes(force=True)
 
     @staticmethod
     def normalize_source_id(source_id: Optional[str]) -> str:
@@ -67,33 +77,62 @@ class PDFSearchIndex:
     # ------------------------------------------------------------------
 
     def _index_key(self, source_id: str, date: str) -> str:
-        return f"{source_id}:{date}"
+        norm = self.normalize_source_id(source_id)
+        return f"{norm}:{date}"
 
     def _index_file(self, source_id: str, date: str) -> Path:
-        source_dir = PDF_INDEX_DIR / source_id
+        norm = self.normalize_source_id(source_id)
+        source_dir = PDF_INDEX_DIR / norm
         source_dir.mkdir(parents=True, exist_ok=True)
         return source_dir / f"{date}.json"
 
-    def _load_all_indexes(self):
-        """Load all existing index files from disk into memory on startup."""
+    def _prepare_page_cache(self, page: Dict[str, Any]):
+        """Precomputes lowercase concatenated text and word set for ultra-fast matching."""
+        ocr_en = page.get("ocr_text_en") or ""
+        ocr_orig = page.get("ocr_text_original") or ""
+        searchable = f"{ocr_en} {ocr_orig}".lower()
+        page["_searchable"] = searchable
+        page["_word_set"] = set(re.findall(r"\w+", searchable))
+
+    def _load_all_indexes(self, force: bool = False):
+        """
+        Incremental index loader with mtime caching.
+        Skips re-reading files from disk if their modification time has not changed.
+        """
         loaded = 0
         try:
+            if not PDF_INDEX_DIR.exists():
+                return
             for source_dir in PDF_INDEX_DIR.iterdir():
                 if not source_dir.is_dir():
                     continue
+                norm_dir = self.normalize_source_id(source_dir.name)
+                INDEXED_SOURCES.add(norm_dir)
                 for idx_file in source_dir.glob("*.json"):
                     try:
-                        with open(idx_file, "r", encoding="utf-8") as f:
+                        mtime = idx_file.stat().st_mtime
+                        file_key = str(idx_file)
+                        if not force and file_key in self._index_mtimes and self._index_mtimes[file_key] == mtime:
+                            continue
+
+                        with open(idx_file, "r", encoding="utf-8-sig") as f:
                             data = json.load(f)
                         key = self._index_key(data["source_id"], data["date"])
+                        
+                        # Precompute searchable lowercase strings and word sets
+                        for page in data.get("pages", []):
+                            self._prepare_page_cache(page)
+
                         self._memory_index[key] = data
+                        self._index_mtimes[file_key] = mtime
                         loaded += 1
                     except Exception as e:
                         logger.warning(f"Could not load index file {idx_file}: {e}")
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"Error checking index directory: {e}")
         if loaded:
-            logger.info(f"PDF Search Index: loaded {loaded} cached index files.")
+            self._search_cache.clear()
+            logger.info(f"PDF Search Index: loaded {loaded} new/updated index files into memory.")
 
     def _save_index(self, source_id: str, date: str):
         key = self._index_key(source_id, date)
@@ -102,8 +141,18 @@ class PDFSearchIndex:
             return
         idx_file = self._index_file(source_id, date)
         try:
+            # Strip internal cache keys before saving to disk
+            clean_pages = []
+            for page in data.get("pages", []):
+                p_copy = {k: v for k, v in page.items() if not k.startswith("_")}
+                clean_pages.append(p_copy)
+            save_data = {k: v for k, v in data.items() if k != "pages"}
+            save_data["pages"] = clean_pages
+
             with open(idx_file, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(save_data, f, ensure_ascii=False, indent=2)
+            self._index_mtimes[str(idx_file)] = idx_file.stat().st_mtime
+            self._search_cache.clear()
         except Exception as e:
             logger.error(f"Could not save index for {source_id}/{date}: {e}")
 
@@ -122,11 +171,10 @@ class PDFSearchIndex:
         """
         OCR + translate a harvested PDF and store results in the search index.
         Skips if already indexed unless force=True.
+        Supports all newspaper sources.
         """
         norm_source_id = self.normalize_source_id(source_id)
-        if norm_source_id not in INDEXED_SOURCES:
-            logger.debug(f"Source {source_id} (normalized: {norm_source_id}) not in INDEXED_SOURCES, skipping index.")
-            return False
+        INDEXED_SOURCES.add(norm_source_id)
 
         key = self._index_key(norm_source_id, date)
         if key in self._memory_index and not force:
@@ -207,6 +255,7 @@ class PDFSearchIndex:
                                 break
                 entry["ocr_text_original"] = "\n\n".join(entry["ocr_text_original"])
                 entry["ocr_text_en"] = "\n\n".join(entry["ocr_text_en"])
+                self._prepare_page_cache(entry)
                 pages.append(entry)
 
             pages.sort(key=lambda x: x["page_num"])
@@ -248,8 +297,9 @@ class PDFSearchIndex:
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
         """
-        Keyword search against OCR-translated English text from harvested PDFs.
-        Returns results ordered by relevance with page_num and snapshot_url.
+        Ultra-fast keyword search against OCR-translated English text from harvested PDFs.
+        Uses cached inverted word sets, substring matching, and in-memory TTL caching.
+        Returns results ordered by relevance with page_num, snapshot_url, and crop_url.
         """
         clean_kw = keywords.strip().lower()
         if not clean_kw:
@@ -259,97 +309,43 @@ class PDFSearchIndex:
         if not tokens:
             tokens = [clean_kw]
 
+        # Instant incremental check (0 disk I/O when unchanged)
         self._load_all_indexes()
-        target_sources = {self.normalize_source_id(s) for s in source_ids} if source_ids else INDEXED_SOURCES
-        results: List[Dict[str, Any]] = []
 
-        for key, idx_doc in self._memory_index.items():
-            src_id = idx_doc.get("source_id", "")
-            if src_id not in target_sources and self.normalize_source_id(src_id) not in target_sources:
-                continue
-            doc_date = idx_doc.get("date", "")
-            if date and doc_date != date:
-                continue
+        target_sources = {self.normalize_source_id(s) for s in source_ids} if source_ids else None
 
-            for page in idx_doc.get("pages", []):
-                searchable = (
-                    page.get("ocr_text_en", "").lower() + " " +
-                    page.get("ocr_text_original", "").lower()
-                )
-                match_count = sum(1 for t in tokens if t in searchable)
-                if match_count == 0:
-                    continue
+        # Check in-memory query cache
+        cache_key = f"{clean_kw}|{','.join(sorted(target_sources)) if target_sources else '*'}|{date or '*'}|{limit}"
+        now_ts = datetime.now().timestamp()
+        if cache_key in self._search_cache:
+            ts, cached_res = self._search_cache[cache_key]
+            if now_ts - ts < 60:
+                return cached_res
 
-                phrase_match = clean_kw in searchable
-
-                best_story = None
-                best_story_score = 0
-                for story in page.get("stories", []):
-                    s_text = (
-                        f"{story.get('title', '')} {story.get('snippet', '')} "
-                        f"{story.get('original_title', '') or ''}"
-                    ).lower()
-                    sc = sum(1 for t in tokens if t in s_text)
-                    if sc > best_story_score:
-                        best_story_score = sc
-                        best_story = story
-
-                en_text = page.get("ocr_text_en", "")
-                snippet = _extract_keyword_snippet(en_text, clean_kw, tokens)
-
-                # Fallback to nearest story or first story if title was not in query
-                if not best_story and page.get("stories"):
-                    for story in page.get("stories"):
-                        s_raw = (story.get("ocr_raw_text") or "").lower()
-                        if any(t in s_raw for t in tokens):
-                            best_story = story
-                            break
-                    if not best_story:
-                        best_story = page.get("stories")[0]
-
-                if best_story and not best_story.get("title"):
-                    best_story["title"] = snippet[:80] if snippet else f"{idx_doc.get('source_name')} - Page {page.get('page_num', 1)}"
-
-                import urllib.parse
-                doc_id_val = idx_doc.get("doc_id", "")
-                pg_num = page.get("page_num", 1)
-                story_id = best_story.get("id", "") if best_story else ""
-                crop_url = f"/api/pdf-search/crop?doc_id={doc_id_val}&page_num={pg_num}&q={urllib.parse.quote_plus(clean_kw)}&story_id={story_id}&source_id={src_id}&date={doc_date}"
-
-                results.append({
-                    "source_id": src_id,
-                    "source_name": idx_doc.get("source_name", src_id),
-                    "date": doc_date,
-                    "doc_id": doc_id_val,
-                    "pdf_path": idx_doc.get("pdf_path", ""),
-                    "page_num": pg_num,
-                    "snapshot_url": page.get("snapshot_url"),
-                    "snapshot_path": page.get("snapshot_path"),
-                    "crop_url": crop_url,
-                    "ocr_confidence": page.get("ocr_confidence", 0.9),
-                    "original_language": page.get("original_language", ""),
-                    "snippet_en": snippet,
-                    "ocr_text_en": page.get("ocr_text_en", ""),
-                    "story": best_story,
-                    "match_count": match_count,
-                    "phrase_match": phrase_match,
-                    "_score": match_count * 2 + (5 if phrase_match else 0),
-                })
-
-        # If a specific date filter produced 0 results, fall back to searching all indexed dates
-        if date and not results:
+        def _scan_pages(filter_date: Optional[str]) -> List[Dict[str, Any]]:
+            scored: List[Dict[str, Any]] = []
             for key, idx_doc in self._memory_index.items():
-                src_id = idx_doc.get("source_id", "")
-                if src_id not in target_sources and self.normalize_source_id(src_id) not in target_sources:
+                src_id = self.normalize_source_id(idx_doc.get("source_id", ""))
+                if target_sources and src_id not in target_sources:
                     continue
                 doc_date = idx_doc.get("date", "")
+                if filter_date and doc_date != filter_date:
+                    continue
 
                 for page in idx_doc.get("pages", []):
-                    searchable = (
-                        page.get("ocr_text_en", "").lower() + " " +
-                        page.get("ocr_text_original", "").lower()
-                    )
-                    match_count = sum(1 for t in tokens if t in searchable)
+                    searchable = page.get("_searchable")
+                    word_set = page.get("_word_set")
+                    if searchable is None or word_set is None:
+                        self._prepare_page_cache(page)
+                        searchable = page.get("_searchable", "")
+                        word_set = page.get("_word_set", set())
+
+                    # Fast pre-check: count matching tokens
+                    match_count = 0
+                    for t in tokens:
+                        if t in word_set or t in searchable:
+                            match_count += 1
+
                     if match_count == 0:
                         continue
 
@@ -370,6 +366,7 @@ class PDFSearchIndex:
                     en_text = page.get("ocr_text_en", "")
                     snippet = _extract_keyword_snippet(en_text, clean_kw, tokens)
 
+                    # Fallback to nearest story or first story if title was not in query
                     if not best_story and page.get("stories"):
                         for story in page.get("stories"):
                             s_raw = (story.get("ocr_raw_text") or "").lower()
@@ -382,13 +379,12 @@ class PDFSearchIndex:
                     if best_story and not best_story.get("title"):
                         best_story["title"] = snippet[:80] if snippet else f"{idx_doc.get('source_name')} - Page {page.get('page_num', 1)}"
 
-                    import urllib.parse
                     doc_id_val = idx_doc.get("doc_id", "")
                     pg_num = page.get("page_num", 1)
                     story_id = best_story.get("id", "") if best_story else ""
                     crop_url = f"/api/pdf-search/crop?doc_id={doc_id_val}&page_num={pg_num}&q={urllib.parse.quote_plus(clean_kw)}&story_id={story_id}&source_id={src_id}&date={doc_date}"
 
-                    results.append({
+                    scored.append({
                         "source_id": src_id,
                         "source_name": idx_doc.get("source_name", src_id),
                         "date": doc_date,
@@ -401,18 +397,40 @@ class PDFSearchIndex:
                         "ocr_confidence": page.get("ocr_confidence", 0.9),
                         "original_language": page.get("original_language", ""),
                         "snippet_en": snippet,
-                        "ocr_text_en": page.get("ocr_text_en", ""),
-                        "story": best_story,
+                        "ocr_text_en": snippet,
+                        "story": {
+                            "id": best_story.get("id"),
+                            "title": best_story.get("title"),
+                            "snippet": best_story.get("snippet"),
+                            "original_title": best_story.get("original_title"),
+                            "original_snippet": best_story.get("original_snippet"),
+                            "category": best_story.get("category", "all"),
+                            "page_num": pg_num,
+                            "ocr_confidence": best_story.get("ocr_confidence", 0.9),
+                            "page_snapshot_url": best_story.get("page_snapshot_url"),
+                            "is_translated": best_story.get("is_translated", False),
+                        } if best_story else None,
                         "match_count": match_count,
                         "phrase_match": phrase_match,
                         "_score": match_count * 2 + (5 if phrase_match else 0),
-                        "fallback_date": True,
+                        "fallback_date": filter_date is None and date is not None,
                     })
+            return scored
+
+        results = _scan_pages(date)
+        if date and not results:
+            # If specific date returned 0, search all indexed dates as fallback
+            results = _scan_pages(None)
 
         results.sort(key=lambda x: x["_score"], reverse=True)
         for r in results:
             r.pop("_score", None)
-        return results[:limit]
+            if not r.get("fallback_date"):
+                r.pop("fallback_date", None)
+
+        final_slice = results[:limit]
+        self._search_cache[cache_key] = (now_ts, final_slice)
+        return final_slice
 
     def get_categorized_stories(
         self,
@@ -554,18 +572,30 @@ class PDFSearchIndex:
             summary[src]["total_pages"] += doc.get("total_pages", 0)
             summary[src]["total_stories"] += doc.get("total_stories", 0)
 
+        all_sources = set(INDEXED_SOURCES)
+        all_sources.update(summary.keys())
         return {
             "indexed_sources": list(summary.values()),
             "total_documents": len(self._memory_index),
-            "eligible_sources": sorted(INDEXED_SOURCES),
+            "eligible_sources": sorted(all_sources),
+            "cache_entries": len(self._search_cache),
         }
 
     async def rebuild_index(self, source_id: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
-        """Scan data/archives/ and re-index all eligible PDFs."""
+        """Scan data/archive/ and re-index all eligible PDFs."""
         from harvester.config import ARCHIVE_DIR
         indexed = failed = skipped = 0
         canonical_target = self.normalize_source_id(source_id) if source_id else None
-        targets = [canonical_target] if canonical_target else sorted(INDEXED_SOURCES)
+
+        if canonical_target:
+            targets = [canonical_target]
+        else:
+            targets_set = set(INDEXED_SOURCES)
+            if ARCHIVE_DIR.exists():
+                for d in ARCHIVE_DIR.iterdir():
+                    if d.is_dir():
+                        targets_set.add(self.normalize_source_id(d.name))
+            targets = sorted(targets_set)
 
         for src_id in targets:
             src_archive = ARCHIVE_DIR / src_id
@@ -588,6 +618,7 @@ class PDFSearchIndex:
                         failed += 1
                     break
 
+        self._search_cache.clear()
         return {
             "status": "rebuild_complete",
             "indexed": indexed,

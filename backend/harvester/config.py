@@ -114,8 +114,8 @@ class Settings(BaseModel):
     telegram_registered_chats_file: Path = DATA_DIR / "telegram_chats.json"
 
     # WhatsApp Green API settings (https://green-api.com)
-    whatsapp_id_instance: str = "710722740408"
-    whatsapp_api_token: str = "c15956758f6c49c3bd1b1f1665120de6b2f02f6c9ba14592af"
+    whatsapp_id_instance: str = "710722781372"
+    whatsapp_api_token: str = "4e9901747774423ab6a334b02ec51fa2da4d899e2a674856ac"
     whatsapp_api_base: str = "https://api.green-api.com"
     whatsapp_media_base: str = "https://media.green-api.com"
     whatsapp_default_chat_id: str = "919445707197@c.us"

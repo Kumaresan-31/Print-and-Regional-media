@@ -66,22 +66,10 @@ class BrowserFlipbookExtractor(BaseExtractor):
             if not stored_cookies:
                 stored_cookies = session_manager.load_cookies(self.source.id)
             if stored_cookies:
-                pw_cookies = []
-                for c in stored_cookies:
-                    cookie_entry = {
-                        "name": c.get("name", ""),
-                        "value": c.get("value", ""),
-                        "domain": c.get("domain", ""),
-                        "path": c.get("path", "/"),
-                    }
-                    if "secure" in c:
-                        cookie_entry["secure"] = c["secure"]
-                    if "httpOnly" in c:
-                        cookie_entry["httpOnly"] = c["httpOnly"]
-                    pw_cookies.append(cookie_entry)
+                pw_cookies = session_manager.sanitize_playwright_cookies(stored_cookies)
                 try:
                     await context.add_cookies(pw_cookies)
-                    logger.info(f"Injected {len(pw_cookies)} session cookies into browser context.")
+                    logger.info(f"Injected {len(pw_cookies)} session cookies into browser context for {self.source.id}.")
                 except Exception as e:
                     logger.warning(f"Could not inject cookies: {e}")
 

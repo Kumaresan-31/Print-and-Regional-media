@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import threading
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -17,7 +18,7 @@ from harvester.config import settings
 logger = logging.getLogger(__name__)
 
 # Dedicated thread pool for non-blocking HTTP translation requests (prevents starving FastAPI event loop)
-_translation_executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="tr_worker")
+_translation_executor = concurrent.futures.ThreadPoolExecutor(max_workers=12, thread_name_prefix="tr_worker")
 
 # Canonical dictionary of sensitive Named Entities to preserve strictly in English
 CANONICAL_NAMED_ENTITIES: Dict[str, str] = {
@@ -111,6 +112,20 @@ class LLMTranslator:
     def __init__(self, review_threshold: float = 0.85):
         self.review_threshold = review_threshold
         self._cache: Dict[str, TranslationResult] = {}
+        self._bing_lock = threading.Lock()
+        self._thread_local = threading.local()
+
+    def _get_http_session(self):
+        """Returns a thread-local requests.Session for thread-safe connection pooling."""
+        session = getattr(self._thread_local, "session", None)
+        if session is None:
+            import requests
+            session = requests.Session()
+            session.headers.update({
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+            })
+            self._thread_local.session = session
+        return session
 
     def extract_named_entities(self, text: str) -> List[Tuple[str, str]]:
         """
@@ -205,38 +220,34 @@ class LLMTranslator:
         return max(0.10, min(0.99, round(base_confidence, 2)))
 
     def _get_bing_credentials(self) -> Optional[Tuple[str, str, str, str]]:
-        """Retrieves or refreshes Bing translator session tokens (IG, IID, key, token)."""
+        """Retrieves or refreshes Bing translator session tokens (IG, IID, key, token) thread-safely."""
         import time
         now = time.time()
         if hasattr(self, "_bing_creds") and self._bing_creds and (now - getattr(self, "_bing_creds_time", 0) < 1800):
             return self._bing_creds
 
-        try:
-            import requests
-            session = getattr(self, "_http_session", None)
-            if session is None:
-                session = requests.Session()
-                session.headers.update({
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-                })
-                self._http_session = session
-
-            r = session.get("https://www.bing.com/translator", timeout=8)
-            ig_match = re.search(r'IG:"([^"]+)"', r.text)
-            iid_match = re.search(r'data-iid="([^"]+)"', r.text)
-            params_match = re.search(r'var params_AbusePreventionHelper\s*=\s*\[([^\]]+)\];', r.text)
-
-            if ig_match and params_match:
-                vals = [v.strip().strip('"\'') for v in params_match.group(1).split(",")]
-                key, token = vals[0], vals[1]
-                ig = ig_match.group(1)
-                iid = iid_match.group(1) if iid_match else "translator.5028"
-                self._bing_creds = (ig, iid, key, token)
-                self._bing_creds_time = now
+        with self._bing_lock:
+            now = time.time()
+            if hasattr(self, "_bing_creds") and self._bing_creds and (now - getattr(self, "_bing_creds_time", 0) < 1800):
                 return self._bing_creds
-        except Exception as e:
-            logger.debug(f"Bing credentials refresh note: {e}")
-        return None
+            try:
+                session = self._get_http_session()
+                r = session.get("https://www.bing.com/translator", timeout=8)
+                ig_match = re.search(r'IG:"([^"]+)"', r.text)
+                iid_match = re.search(r'data-iid="([^"]+)"', r.text)
+                params_match = re.search(r'var params_AbusePreventionHelper\s*=\s*\[([^\]]+)\];', r.text)
+
+                if ig_match and params_match:
+                    vals = [v.strip().strip('"\'') for v in params_match.group(1).split(",")]
+                    key, token = vals[0], vals[1]
+                    ig = ig_match.group(1)
+                    iid = iid_match.group(1) if iid_match else "translator.5028"
+                    self._bing_creds = (ig, iid, key, token)
+                    self._bing_creds_time = now
+                    return self._bing_creds
+            except Exception as e:
+                logger.debug(f"Bing credentials refresh note: {e}")
+            return None
 
     def _translate_sync(self, text: str, source_lang: str) -> str:
         """Multi-engine synchronous translation with automatic chunking and noise pre-cleaning."""
@@ -266,14 +277,7 @@ class LLMTranslator:
             creds = self._get_bing_credentials()
             if creds:
                 ig, iid, key, token = creds
-                session = getattr(self, "_http_session", None)
-                if session is None:
-                    import requests
-                    session = requests.Session()
-                    session.headers.update({
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-                    })
-                    self._http_session = session
+                session = self._get_http_session()
 
                 trans_url = f"https://www.bing.com/ttranslatev3?isVertical=1&IG={ig}&IID={iid}"
                 from_lang = source_lang if source_lang not in ("auto", "autodetect", "") else "auto-detect"
@@ -469,21 +473,23 @@ class LLMTranslator:
             # Short enough — use normal translate path
             return await self.translate(clean_text, source_lang)
 
-        # Translate chunks with gentle pacing to avoid HTTP 429
-        loop = asyncio.get_event_loop()
+        # Translate chunks concurrently with bounded semaphore to stay well under HTTP 429
+        loop = asyncio.get_running_loop()
         translated_chunks: List[str] = []
         all_entities: List[str] = []
         min_confidence = 1.0
         any_needs_review = False
 
-        raw_translations = []
-        for chunk in chunks:
-            try:
-                raw_item = await loop.run_in_executor(_translation_executor, self._translate_sync, chunk, source_lang)
-                raw_translations.append(raw_item)
-            except Exception as ce:
-                raw_translations.append(ce)
-            await asyncio.sleep(0.04)
+        chunk_sem = asyncio.Semaphore(4)
+
+        async def _translate_chunk(chunk_text: str):
+            async with chunk_sem:
+                try:
+                    return await loop.run_in_executor(_translation_executor, self._translate_sync, chunk_text, source_lang)
+                except Exception as ce:
+                    return ce
+
+        raw_translations = await asyncio.gather(*(_translate_chunk(c) for c in chunks))
 
         for chunk, raw in zip(chunks, raw_translations):
             if isinstance(raw, Exception) or not raw:

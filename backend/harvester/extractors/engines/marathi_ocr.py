@@ -49,10 +49,13 @@ for exe in TESSERACT_EXE_CANDIDATES:
 
 # Configure project tessdata directory with mar.traineddata and eng.traineddata
 LOCAL_TESSDATA = (BASE_DIR / "data" / "tessdata").resolve()
+if not LOCAL_TESSDATA.exists() and Path("data/tessdata").resolve().exists():
+    LOCAL_TESSDATA = Path("data/tessdata").resolve()
+
+# On Windows, Tesseract CLI strictly requires --tessdata-dir with forward slashes
+TESSDATA_ARG = f"--tessdata-dir {str(LOCAL_TESSDATA).replace(os.sep, '/')}" if LOCAL_TESSDATA.exists() else ""
 if LOCAL_TESSDATA.exists():
     os.environ["TESSDATA_PREFIX"] = str(LOCAL_TESSDATA)
-elif Path("data/tessdata").resolve().exists():
-    os.environ["TESSDATA_PREFIX"] = str(Path("data/tessdata").resolve())
 
 MARATHI_KNOWN_SOURCES = {
     "lokmat", "loksatta", "sakaal", "sakal", "maharashtra_times",
@@ -84,14 +87,14 @@ class MarathiOCREngine:
     def _check_installed_languages(self):
         """Verifies if 'mar' and 'eng' traineddata are available."""
         try:
-            langs = pytesseract.get_languages()
+            langs = pytesseract.get_languages(config=TESSDATA_ARG)
             if "mar" in langs and "eng" in langs:
                 self.default_lang = "mar+eng"
             elif "mar" in langs:
                 self.default_lang = "mar"
             else:
                 logger.warning(
-                    f"Marathi ('mar') traineddata not found in {os.environ.get('TESSDATA_PREFIX')}. "
+                    f"Marathi ('mar') traineddata not found in {LOCAL_TESSDATA}. "
                     f"Available languages: {langs}"
                 )
                 self.default_lang = "eng"
@@ -214,7 +217,7 @@ class MarathiOCREngine:
         custom_config = r'--oem 3 --psm 6' (or psm 3/4 for broadsheets)
         """
         ocr_lang = lang or self.default_lang
-        custom_config = f"--oem 3 --psm {psm}"
+        custom_config = f"{TESSDATA_ARG} --oem 3 --psm {psm}".strip()
 
         if preprocess:
             img = self.preprocess_image(image_input)
@@ -249,7 +252,7 @@ class MarathiOCREngine:
         or article regions with word-level coordinates and confidence metrics.
         """
         ocr_lang = lang or self.default_lang
-        custom_config = f"--oem 3 --psm {psm}"
+        custom_config = f"{TESSDATA_ARG} --oem 3 --psm {psm}".strip()
 
         if isinstance(image_input, (str, Path)):
             pil_img = Image.open(image_input).convert("RGB")
@@ -273,7 +276,7 @@ class MarathiOCREngine:
             data = pytesseract.image_to_data(
                 pil_img,
                 lang=ocr_lang,
-                config="--psm 3",
+                config=f"{TESSDATA_ARG} --psm 3".strip(),
                 output_type=pytesseract.Output.DICT
             )
 
